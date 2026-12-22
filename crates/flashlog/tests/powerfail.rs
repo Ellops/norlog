@@ -10,9 +10,22 @@ const SECTORS: usize = 4;
 const SECTOR_SIZE: usize = 256;
 const TOTAL: usize = SECTORS * SECTOR_SIZE;
 
-/// Plain RAM flash without the `1 -> 0` check, so tests can mount damaged bytes.
+/// Plain RAM flash without the `1 -> 0` check (like real parts), so tests can mount damaged
+/// bytes. Write number `fail_at` (1-based; 0 = never) stops half-way and returns an error.
 struct RawFlash {
     bytes: Vec<u8>,
+    writes: usize,
+    fail_at: usize,
+}
+
+impl RawFlash {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            writes: 0,
+            fail_at: 0,
+        }
+    }
 }
 
 impl NorFlash for RawFlash {
@@ -28,14 +41,22 @@ impl NorFlash for RawFlash {
     }
 
     fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), FlashError> {
+        self.writes += 1;
+        let failing = self.writes == self.fail_at;
         let dst = self
             .bytes
             .get_mut(offset..offset + data.len())
             .ok_or(FlashError::OutOfBounds)?;
-        for (slot, &b) in dst.iter_mut().zip(data) {
+        let n = if failing { data.len() / 2 } else { data.len() };
+        for (slot, &b) in dst.iter_mut().zip(&data[..n]) {
             *slot &= b;
         }
-        Ok(())
+        // Any driver error will do; the MCU keeps running afterwards.
+        if failing {
+            Err(FlashError::OutOfBounds)
+        } else {
+            Ok(())
+        }
     }
 
     fn erase_sector(&mut self, sector: usize) -> Result<(), FlashError> {
@@ -153,7 +174,7 @@ fn a_flipped_bit_never_yields_a_wrong_record_number_or_payload() {
         for bit in 0..8 {
             let mut bytes = raw.clone();
             bytes[byte] ^= 1 << bit;
-            let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(RawFlash { bytes }).unwrap();
+            let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(RawFlash::new(bytes)).unwrap();
             for (seq, payload) in read_all(&mut log) {
                 assert_eq!(
                     want.get(&seq),
@@ -227,6 +248,36 @@ fn power_cut_while_recovering_a_torn_record_loses_nothing() {
         let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(log.release()).unwrap();
         assert_eq!(read_all(&mut log).last().unwrap(), &(6, b"next".to_vec()));
     }
+}
+
+#[test]
+fn appends_after_a_failed_write_are_kept() {
+    // Mount formats with one write; each append writes header, payload, commit marker. Write 15
+    // is the payload of the 5th append: it stops half-way with an error.
+    let mut flash = RawFlash::new(vec![0xFF; TOTAL]);
+    flash.fail_at = 1 + 4 * 3 + 2;
+    let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
+    let mut acked = BTreeMap::new();
+    let mut failed = 0;
+    for i in 0u8..15 {
+        let payload = vec![i; 13];
+        match log.append(&payload) {
+            Ok(seq) => {
+                acked.insert(seq, payload);
+            }
+            Err(_) => failed += 1,
+        }
+    }
+    assert_eq!((failed, acked.len()), (1, 14));
+    assert_eq!(
+        read_all(&mut log).into_iter().collect::<BTreeMap<_, _>>(),
+        acked
+    );
+    let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(log.release()).unwrap();
+    assert_eq!(
+        read_all(&mut log).into_iter().collect::<BTreeMap<_, _>>(),
+        acked
+    );
 }
 
 #[test]

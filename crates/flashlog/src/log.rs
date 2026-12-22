@@ -78,6 +78,8 @@ pub struct FlashLog<F, const SECTORS: usize, const SECTOR_SIZE: usize> {
     write_cursor: usize,
     next_seq: u64,
     live_records: usize,
+    /// An append failed part-way, so bytes at the write cursor may be half-written.
+    torn: bool,
 }
 
 impl<F: NorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
@@ -135,6 +137,7 @@ impl<F: NorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
                 write_cursor: SECTOR_HEADER_LEN,
                 next_seq: 1,
                 live_records: 0,
+                torn: false,
             });
         };
 
@@ -169,6 +172,7 @@ impl<F: NorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
             write_cursor: active_cursor,
             next_seq: max_seq + 1,
             live_records,
+            torn: false,
         };
 
         // A power cut left part of a record at the end of the active sector: make it skippable
@@ -206,6 +210,9 @@ impl<F: NorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
 
     /// Appends one payload slice durably and returns its assigned 1-based sequence number.
     ///
+    /// If a write fails part-way, the error is returned and the next `append` first makes the
+    /// half-written bytes skippable, so later records stay readable.
+    ///
     /// # Errors
     /// Returns [`LogError::PayloadTooLarge`] or [`LogError::Flash`] (e.g. simulated power cut).
     pub fn append(&mut self, payload: &[u8]) -> Result<u64, LogError> {
@@ -216,18 +223,38 @@ impl<F: NorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
         if SECTOR_HEADER_LEN + slot > SECTOR_SIZE {
             return Err(LogError::PayloadTooLarge);
         }
+        if self.torn {
+            self.recover_tail()?;
+            self.torn = false;
+        }
         if self.write_cursor + slot > SECTOR_SIZE {
             self.rotate_sector()?;
         }
 
         let seq = self.next_seq;
         let header = RecordHeader::new(seq, payload).ok_or(LogError::PayloadTooLarge)?;
-
         let base = self.active_sector * SECTOR_SIZE + self.write_cursor;
-        // 1. Write header
+        if let Err(err) = self.write_record(base, &header, payload) {
+            self.torn = true;
+            return Err(err);
+        }
+
+        self.write_cursor += slot;
+        self.next_seq += 1;
+        self.live_records += 1;
+        Ok(seq)
+    }
+
+    /// Writes header, padded payload and, last, the commit marker of one record at `base`.
+    fn write_record(
+        &mut self,
+        base: usize,
+        header: &RecordHeader,
+        payload: &[u8],
+    ) -> Result<(), LogError> {
         self.flash.write(base, &header.encode())?;
 
-        // 2. Write aligned payload (padding trailing alignment bytes with 0xFF)
+        // Pad the payload to the 4-byte write alignment with 0xFF.
         let aligned = align_up(payload.len());
         if aligned > 0 {
             let mut padded = [0xFFu8; MAX_RECORD_PAYLOAD];
@@ -236,14 +263,10 @@ impl<F: NorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
                 .write(base + RECORD_HEADER_LEN, &padded[..aligned])?;
         }
 
-        // 3. Commit trailer last: partial writes prior to this never verify as committed.
+        // Commit marker last: a record cut short before this never reads as committed.
         self.flash
             .write(base + RECORD_HEADER_LEN + aligned, &COMMIT_MARKER)?;
-
-        self.write_cursor += slot;
-        self.next_seq += 1;
-        self.live_records += 1;
-        Ok(seq)
+        Ok(())
     }
 
     /// Replays all committed records from oldest sector generation to newest, invoking `visitor`.
