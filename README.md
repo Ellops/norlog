@@ -53,7 +53,7 @@ cargo check -p flashlog --target riscv32imc-unknown-none-elf
 ```
 
 Verified locally:
-- Exhaustive byte-by-byte power-cut test (cuts at every byte offset `0..96`, including sector rollover).
+- Byte-by-byte power-cut test: a cut after every write byte count `0..=96` of an append and a cut during the sector erase, both mid-sector and on an append that rolls over into the oldest sector. Nothing but the oldest sector (when the rollover erased it) may be lost, and the newest record must stay.
 - `proptest` state-machine equivalence against a reference ring buffer across arbitrary appends and remounts.
 - Host torture harness: **5,000 / 5,000 randomized power cuts survived, 0 corruptions**.
 - Wear leveling: **min 160 / max 161 erases (`delta = 1`)** after 100,000 appends on 8 × 4 KiB sectors.

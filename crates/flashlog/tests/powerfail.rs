@@ -99,61 +99,94 @@ fn read_all<F: NorFlash, const S: usize>(log: &mut FlashLog<F, SECTORS, S>) -> V
     out
 }
 
-#[test]
-fn survives_power_cut_at_every_single_byte_offset_during_append() {
-    // Seed a log with committed records across more than one sector.
-    let mut base_flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
-    let mut base_log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(base_flash).unwrap();
-    for i in 0u8..12 {
-        let payload = [i; 21]; // unaligned length tests padding + alignment
-        base_log.append(&payload).unwrap();
+/// Cuts power during `NEW` appended to `base`, once per write byte count `0..=96` and once
+/// during the first sector erase, then checks the remounted log. At most `may_drop` of the
+/// oldest records may go (the sector a rollover erases); the newest must stay.
+fn check_every_cut(base: &MemFlash<SECTORS, SECTOR_SIZE, TOTAL>, may_drop: usize, case: &str) {
+    const NEW: &[u8] = b"power-cut-probe-payload-12345";
+    let before = read_all(&mut FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(base.clone()).unwrap());
+    let next_seq = before.last().unwrap().0 + 1;
+
+    for cut in (0..=96).map(Some).chain([None]) {
+        let mut faulting = FaultingFlash::new(base.clone());
+        match cut {
+            Some(budget) => faulting.arm_write_cut(budget),
+            None => faulting.arm_erase_cut(0),
+        }
+        let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(faulting).unwrap();
+        let appended = log.append(NEW).is_ok();
+        let mut log =
+            FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(log.release().into_inner()).unwrap();
+        let mut after = read_all(&mut log);
+
+        if appended {
+            assert_eq!(
+                after.pop(),
+                Some((next_seq, NEW.to_vec())),
+                "{case} {cut:?}"
+            );
+        }
+        assert!(
+            before.ends_with(&after),
+            "{case} {cut:?}: lost or changed records"
+        );
+        assert!(
+            after.len() + may_drop >= before.len(),
+            "{case} {cut:?}: lost too much"
+        );
+        assert_eq!(
+            after.last(),
+            before.last(),
+            "{case} {cut:?}: newest record lost"
+        );
+
+        // The recovered log keeps working across another remount.
+        let seq = log.append(b"after-recovery").unwrap();
+        let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(log.release()).unwrap();
+        let last = read_all(&mut log).pop();
+        assert_eq!(
+            last,
+            Some((seq, b"after-recovery".to_vec())),
+            "{case} {cut:?}"
+        );
     }
-    base_flash = base_log.release();
+}
 
-    let mut clean_mount = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(base_flash.clone()).unwrap();
-    let expected_before = read_all(&mut clean_mount);
-    assert!(expected_before.len() >= 6);
-    let last_seq_before = expected_before.last().unwrap().0;
+#[test]
+fn survives_a_power_cut_at_every_byte_of_an_append() {
+    // Mid-sector: 12 records of 21 bytes (unaligned, so padding is exercised) leave room in
+    // sector 2 for the next append, so nothing may be lost.
+    let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
+    let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
+    for i in 0u8..12 {
+        log.append(&[i; 21]).unwrap();
+    }
+    check_every_cut(&log.release(), 0, "mid-sector");
 
-    // Try cutting power after EVERY byte budget from 0 through 96 during a new append (incl. rollover!).
-    let new_payload = b"power-cut-probe-payload-12345";
-    for budget in 0..96 {
-        let mut ff = FaultingFlash::new(base_flash.clone());
-        ff.arm_write_cut(budget);
-        let mut fl = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(ff).unwrap();
-        let append_res = fl.append(new_payload);
-        let survived_flash = fl.release().into_inner();
-
-        let mut recovered = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(survived_flash).unwrap();
-        let after = read_all(&mut recovered);
-
-        if append_res.is_ok() {
-            let last = after.last().unwrap();
-            assert_eq!(last.0, last_seq_before + 1);
-            assert_eq!(last.1.as_slice(), new_payload);
-        } else {
-            // Every record committed before the cut must still be present and intact
-            // (a rollover may drop the oldest sector if erase ran before the cut).
-            for (seq, bytes) in &after {
-                let orig = expected_before.iter().find(|(s, _)| s == seq);
-                assert!(
-                    orig.is_some(),
-                    "budget={budget} introduced phantom seq={seq}"
-                );
-                assert_eq!(
-                    &orig.unwrap().1,
-                    bytes,
-                    "budget={budget} corrupted seq={seq}"
-                );
-            }
-            // Subsequent writes must succeed cleanly after recovery.
-            let next_seq = recovered.append(b"after-recovery").unwrap();
-            let mut latest_buf = [0u8; 64];
-            let (lseq, llen) = recovered.latest(&mut latest_buf).unwrap().unwrap();
-            assert_eq!(lseq, next_seq);
-            assert_eq!(&latest_buf[..llen], b"after-recovery");
+    // Rollover: fill until all 4 sectors are used and the active one is full, so the next
+    // append erases the oldest sector (5 records) and writes its header first.
+    let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
+    let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
+    let mut i = 0u8;
+    loop {
+        log.append(&[i; 21]).unwrap();
+        i += 1;
+        let stats = log.stats();
+        if stats.generation >= 4 && stats.write_cursor + 52 > SECTOR_SIZE {
+            break;
         }
     }
+    let base = log.release();
+    let rolled = {
+        let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(base.clone()).unwrap();
+        log.append(b"probe").unwrap();
+        log.stats().generation
+    };
+    assert_eq!(
+        rolled, 5,
+        "the probe append must roll over into a used sector"
+    );
+    check_every_cut(&base, 5, "rollover");
 }
 
 #[test]
