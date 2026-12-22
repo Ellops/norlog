@@ -16,7 +16,7 @@ Designed for microcontrollers (**ESP32-C3**, **STM32 / ARM Cortex-M**, **RP2040*
   2. `payload` padded to 4-byte boundary with `0xFF`
   3. `COMMIT_MARKER` (4 B: `A5 5A 3C C3`), written **last** so a torn write prior to commit never looks valid.
 
-On `mount()`, `flashlog` validates sector headers, walks valid records in ascending generation order, skips any uncommitted or CRC-invalid tail, and rotates to the next clean sector if the active tail is dirty—ensuring future writes never violate NOR `1 -> 0` programming physics.
+On `mount()`, `flashlog` validates sector headers and walks valid records in ascending generation order. If a power cut left part of a record at the end of the active sector, it zeroes those bytes (NOR flash can always clear bits to 0) and keeps writing after them; readers skip zeroed words. The first zeroed word is written last, so a second cut during recovery is harmless. A power cut therefore loses only the record being written, not an older sector.
 
 ## Usage
 

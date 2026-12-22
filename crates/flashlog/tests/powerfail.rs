@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
 
 use flashlog::format::{record_slot_len, SECTOR_HEADER_LEN};
 use flashlog::{FaultingFlash, FlashError, FlashLog, MemFlash, NorFlash};
@@ -46,7 +48,27 @@ impl NorFlash for RawFlash {
     }
 }
 
-fn read_all<F: NorFlash>(log: &mut FlashLog<F, SECTORS, SECTOR_SIZE>) -> Vec<(u64, Vec<u8>)> {
+/// Shared handle, so a test keeps the flash contents when a power cut makes `mount` fail.
+#[derive(Clone)]
+struct Shared(Rc<RefCell<FaultingFlash<SECTORS, SECTOR_SIZE, TOTAL>>>);
+
+impl NorFlash for Shared {
+    const WRITE_ALIGN: usize = 4;
+
+    fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), FlashError> {
+        self.0.borrow_mut().read(offset, buf)
+    }
+
+    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), FlashError> {
+        self.0.borrow_mut().write(offset, data)
+    }
+
+    fn erase_sector(&mut self, sector: usize) -> Result<(), FlashError> {
+        self.0.borrow_mut().erase_sector(sector)
+    }
+}
+
+fn read_all<F: NorFlash, const S: usize>(log: &mut FlashLog<F, SECTORS, S>) -> Vec<(u64, Vec<u8>)> {
     let mut scratch = [0u8; 256];
     let mut out = Vec::new();
     log.iter_records(&mut scratch, |seq, payload| {
@@ -140,6 +162,70 @@ fn a_flipped_bit_never_yields_a_wrong_record_number_or_payload() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn repeated_power_cuts_cost_only_the_torn_records() {
+    const BIG: usize = 4096;
+    let flash = MemFlash::<SECTORS, BIG, { SECTORS * BIG }>::new();
+    let mut log = FlashLog::<_, SECTORS, BIG>::mount(flash).unwrap();
+    for i in 0u8..100 {
+        log.append(&[i; 32]).unwrap();
+    }
+    let mut flash = log.release();
+    let want = read_all(&mut FlashLog::<_, SECTORS, BIG>::mount(flash.clone()).unwrap());
+    let erases = *flash.erase_counts();
+
+    // 20 boots in a row, each losing power part-way through an append (the 32-byte record
+    // takes 52 bytes: header, payload or commit marker). Each recovery runs on the next boot.
+    for boot in 0..20 {
+        let mut faulting = FaultingFlash::new(flash);
+        faulting.arm_write_cut(1 + boot * 5 % 51);
+        let mut log = FlashLog::<_, SECTORS, BIG>::mount(faulting).unwrap();
+        assert!(log.append(&[0xAB; 32]).is_err());
+        let mut log = FlashLog::<_, SECTORS, BIG>::mount(log.release().into_inner()).unwrap();
+        assert_eq!(read_all(&mut log), want, "boot {boot}");
+        flash = log.release();
+    }
+    assert_eq!(
+        *flash.erase_counts(),
+        erases,
+        "recovery must not erase a sector"
+    );
+    let mut log = FlashLog::<_, SECTORS, BIG>::mount(flash).unwrap();
+    assert_eq!(log.append(b"after the cuts").unwrap(), 101);
+}
+
+#[test]
+fn power_cut_while_recovering_a_torn_record_loses_nothing() {
+    let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
+    let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
+    for i in 0u8..5 {
+        log.append(&[i; 13]).unwrap();
+    }
+    let want = read_all(&mut log);
+    // Tear a 40-byte append after its header and 34 payload bytes.
+    let mut faulting = FaultingFlash::new(log.release());
+    faulting.arm_write_cut(50);
+    let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(faulting).unwrap();
+    assert!(log.append(&[0x11; 40]).is_err());
+    let torn = log.release().into_inner();
+
+    // The next boot zeroes 52 bytes to recover; cut it after every possible byte count.
+    for budget in 0..=56 {
+        let mut faulting = FaultingFlash::new(torn.clone());
+        faulting.arm_write_cut(budget);
+        let shared = Shared(Rc::new(RefCell::new(faulting)));
+        let recovered = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(shared.clone()).is_ok();
+        assert_eq!(recovered, budget >= 52, "budget {budget}");
+        let after_cut = shared.0.borrow().clone().into_inner();
+
+        let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(after_cut).unwrap();
+        assert_eq!(read_all(&mut log), want, "budget {budget}");
+        assert_eq!(log.append(b"next").unwrap(), 6, "budget {budget}");
+        let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(log.release()).unwrap();
+        assert_eq!(read_all(&mut log).last().unwrap(), &(6, b"next".to_vec()));
     }
 }
 

@@ -1,15 +1,16 @@
 //! Power-fail-safe, round-robin wear-leveled circular record log over NOR flash.
 //!
 //! Zero heap allocation (`no_std`, no `alloc` required). Every record writes its header
-//! and payload first, and commits by writing [`COMMIT_MARKER`] last. On remount after any
-//! sudden power cut, any uncommitted or CRC-invalid tail is cleanly skipped without losing
-//! previously committed records.
+//! and payload first, and commits by writing [`COMMIT_MARKER`] last. On remount after a
+//! sudden power cut, the torn bytes of the interrupted record are zeroed (NOR flash can
+//! always clear bits) and readers skip zeroed words, so the log keeps writing in the same
+//! sector and loses nothing but the record that was being written.
 
 use core::fmt;
 
 use crate::flash::{FlashError, NorFlash};
 use crate::format::{
-    align_up, record_slot_len, RecordHeader, SectorHeader, COMMIT_LEN, COMMIT_MARKER,
+    align_up, record_slot_len, RecordHeader, SectorHeader, ALIGN, COMMIT_LEN, COMMIT_MARKER,
     RECORD_HEADER_LEN, SECTOR_HEADER_LEN,
 };
 
@@ -25,7 +26,8 @@ pub enum LogError {
     PayloadTooLarge,
     /// Caller buffer too small to hold the decoded record payload.
     BufferTooSmall,
-    /// Flash geometry requires at least 2 sectors and space for a sector header + 1 record.
+    /// Flash geometry requires at least 2 sectors, a sector size that is a multiple of 4 and
+    /// space for a sector header + 1 record.
     InvalidGeometry,
 }
 
@@ -84,13 +86,17 @@ impl<F: NorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
     /// Mounts an existing log or formats sector 0 on blank/corrupted flash.
     ///
     /// Scans all sector headers, validates CRCs, walks committed records in ascending generation
-    /// order, skips any torn/uncommitted tail, and positions the write cursor immediately after
-    /// the last valid record (or rolls to the next clean sector if the active tail is dirty).
+    /// order, and positions the write cursor after the last valid record. A torn record at the
+    /// end of the active sector is zeroed and the cursor moves past it; only damage followed by
+    /// more written data (not a torn tail) makes the log roll to the next sector instead.
     ///
     /// # Errors
     /// Returns [`LogError`] on invalid geometry or unrecoverable flash errors.
     pub fn mount(mut flash: F) -> Result<Self, LogError> {
-        if SECTORS < 2 || SECTOR_SIZE <= SECTOR_HEADER_LEN + RECORD_HEADER_LEN + COMMIT_LEN {
+        if SECTORS < 2
+            || SECTOR_SIZE <= SECTOR_HEADER_LEN + RECORD_HEADER_LEN + COMMIT_LEN
+            || !SECTOR_SIZE.is_multiple_of(ALIGN)
+        {
             return Err(LogError::InvalidGeometry);
         }
         let mut generations = [0u32; SECTORS];
@@ -165,10 +171,10 @@ impl<F: NorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
             live_records,
         };
 
-        // If a power cut left partial non-0xFF bytes in the active sector tail, rotate to the
-        // next sector cleanly so we never violate NOR 1->0 rules on future appends.
+        // A power cut left part of a record at the end of the active sector: make it skippable
+        // and write after it, instead of erasing the oldest sector to get clean space.
         if active_tail_dirty {
-            log.rotate_sector()?;
+            log.recover_tail()?;
         }
 
         Ok(log)
@@ -267,42 +273,16 @@ impl<F: NorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
             visited_gen = next_gen;
 
             let mut offset = SECTOR_HEADER_LEN;
-            let base = sec * SECTOR_SIZE;
-            while offset + RECORD_HEADER_LEN <= SECTOR_SIZE {
-                let mut hbuf = [0u8; RECORD_HEADER_LEN];
-                self.flash.read(base + offset, &mut hbuf)?;
-                if RecordHeader::is_erased(&hbuf) {
-                    break;
+            loop {
+                match read_slot::<F, SECTOR_SIZE>(&mut self.flash, sec, offset, scratch)? {
+                    Slot::End | Slot::Dirty => break,
+                    Slot::Dead => offset += ALIGN,
+                    Slot::Record { seq, len, slot } => {
+                        visitor(seq, &scratch[..len]);
+                        total += 1;
+                        offset += slot;
+                    }
                 }
-                let Some(hdr) = RecordHeader::decode(&hbuf) else {
-                    break;
-                };
-                let len = usize::from(hdr.len);
-                let slot = record_slot_len(len);
-                if len > MAX_RECORD_PAYLOAD || offset + slot > SECTOR_SIZE {
-                    break;
-                }
-                let mut commit = [0u8; COMMIT_LEN];
-                self.flash.read(
-                    base + offset + RECORD_HEADER_LEN + align_up(len),
-                    &mut commit,
-                )?;
-                if commit != COMMIT_MARKER {
-                    break;
-                }
-                if len > scratch.len() {
-                    return Err(LogError::BufferTooSmall);
-                }
-                if len > 0 {
-                    self.flash
-                        .read(base + offset + RECORD_HEADER_LEN, &mut scratch[..len])?;
-                }
-                if !hdr.matches(&scratch[..len]) {
-                    break;
-                }
-                visitor(hdr.seq, &scratch[..len]);
-                total += 1;
-                offset += slot;
             }
         }
         Ok(total)
@@ -330,6 +310,63 @@ impl<F: NorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
         } else {
             Ok(None)
         }
+    }
+
+    /// Makes torn bytes at the write cursor skippable, or rolls to the next sector if they
+    /// are not a torn tail.
+    fn recover_tail(&mut self) -> Result<(), LogError> {
+        if !self.bury_tail(self.write_cursor)? {
+            self.rotate_sector()?;
+        }
+        Ok(())
+    }
+
+    /// Zeroes the torn bytes that start at `offset` in the active sector and moves the write
+    /// cursor past them. The word at `offset` is zeroed last: until then readers stop there, so
+    /// a power cut during this step leaves the log as it was.
+    ///
+    /// Returns `false`, changing nothing, if written bytes reach further than one record slot
+    /// past `offset`: that is damage in the middle of the sector, not a torn tail.
+    fn bury_tail(&mut self, offset: usize) -> Result<bool, LogError> {
+        const ZEROS: [u8; 64] = [0u8; 64];
+        let base = self.active_sector * SECTOR_SIZE;
+        let limit = (offset + record_slot_len(MAX_RECORD_PAYLOAD)).min(SECTOR_SIZE);
+
+        let mut chunk = [0u8; 64];
+        let mut at = limit;
+        while at < SECTOR_SIZE {
+            let n = (SECTOR_SIZE - at).min(chunk.len());
+            self.flash.read(base + at, &mut chunk[..n])?;
+            if chunk[..n].iter().any(|&b| b != 0xFF) {
+                return Ok(false);
+            }
+            at += n;
+        }
+
+        let mut end = offset;
+        at = offset;
+        while at < limit {
+            let n = (limit - at).min(chunk.len());
+            self.flash.read(base + at, &mut chunk[..n])?;
+            if let Some(last) = chunk[..n].iter().rposition(|&b| b != 0xFF) {
+                end = at + last + 1;
+            }
+            at += n;
+        }
+        let end = align_up(end);
+        if end == offset {
+            return Ok(true);
+        }
+
+        at = offset + ALIGN;
+        while at < end {
+            let n = (end - at).min(ZEROS.len());
+            self.flash.write(base + at, &ZEROS[..n])?;
+            at += n;
+        }
+        self.flash.write(base + offset, &ZEROS[..ALIGN])?;
+        self.write_cursor = end;
+        Ok(true)
     }
 
     /// Strict round-robin sector rotation: erases `(active + 1) % SECTORS` (always the oldest
@@ -368,45 +405,91 @@ fn scan_sector<F: NorFlash, const SECTOR_SIZE: usize>(
     sector: usize,
     scratch: &mut [u8; MAX_RECORD_PAYLOAD],
 ) -> Result<(usize, u64, usize, bool), LogError> {
-    let base = sector * SECTOR_SIZE;
     let mut offset = SECTOR_HEADER_LEN;
     let mut count = 0usize;
     let mut max_seq = 0u64;
 
-    while offset + RECORD_HEADER_LEN <= SECTOR_SIZE {
-        let mut hbuf = [0u8; RECORD_HEADER_LEN];
-        flash.read(base + offset, &mut hbuf)?;
-        if RecordHeader::is_erased(&hbuf) {
-            return Ok((count, max_seq, offset, false));
+    loop {
+        match read_slot::<F, SECTOR_SIZE>(flash, sector, offset, scratch)? {
+            Slot::End => return Ok((count, max_seq, offset, false)),
+            Slot::Dirty => return Ok((count, max_seq, offset, true)),
+            Slot::Dead => offset += ALIGN,
+            Slot::Record { seq, slot, .. } => {
+                count += 1;
+                max_seq = max_seq.max(seq);
+                offset += slot;
+            }
         }
-        let Some(hdr) = RecordHeader::decode(&hbuf) else {
-            return Ok((count, max_seq, offset, true));
-        };
-        let len = usize::from(hdr.len);
-        let slot = record_slot_len(len);
-        if len > MAX_RECORD_PAYLOAD || offset + slot > SECTOR_SIZE {
-            return Ok((count, max_seq, offset, true));
-        }
-        let mut commit = [0u8; COMMIT_LEN];
-        flash.read(
-            base + offset + RECORD_HEADER_LEN + align_up(len),
-            &mut commit,
-        )?;
-        if commit != COMMIT_MARKER {
-            return Ok((count, max_seq, offset, true));
-        }
-        if len > 0 {
-            flash.read(base + offset + RECORD_HEADER_LEN, &mut scratch[..len])?;
-        }
-        if !hdr.matches(&scratch[..len]) {
-            return Ok((count, max_seq, offset, true));
-        }
-        count += 1;
-        if hdr.seq > max_seq {
-            max_seq = hdr.seq;
-        }
-        offset += slot;
     }
+}
 
-    Ok((count, max_seq, offset, false))
+/// What a reader finds at one offset of a sector.
+enum Slot {
+    /// Erased flash: nothing is written from here on.
+    End,
+    /// A zeroed word left by tail recovery: skip [`ALIGN`] bytes.
+    Dead,
+    /// A committed record whose `len`-byte payload is now in the scratch buffer.
+    Record { seq: u64, len: usize, slot: usize },
+    /// Torn or damaged bytes: readers stop here.
+    Dirty,
+}
+
+/// Reads the slot at `offset` of `sector`, the one record parser both readers share.
+fn read_slot<F: NorFlash, const SECTOR_SIZE: usize>(
+    flash: &mut F,
+    sector: usize,
+    offset: usize,
+    scratch: &mut [u8],
+) -> Result<Slot, LogError> {
+    let base = sector * SECTOR_SIZE;
+    if offset + ALIGN > SECTOR_SIZE {
+        return Ok(Slot::End);
+    }
+    let mut word = [0u8; ALIGN];
+    flash.read(base + offset, &mut word)?;
+    // A record header starts with its tag, never with a zero word.
+    if word == [0u8; ALIGN] {
+        return Ok(Slot::Dead);
+    }
+    if offset + RECORD_HEADER_LEN > SECTOR_SIZE {
+        return Ok(if word == [0xFF; ALIGN] {
+            Slot::End
+        } else {
+            Slot::Dirty
+        });
+    }
+    let mut hbuf = [0u8; RECORD_HEADER_LEN];
+    flash.read(base + offset, &mut hbuf)?;
+    if RecordHeader::is_erased(&hbuf) {
+        return Ok(Slot::End);
+    }
+    let Some(hdr) = RecordHeader::decode(&hbuf) else {
+        return Ok(Slot::Dirty);
+    };
+    let len = usize::from(hdr.len);
+    let slot = record_slot_len(len);
+    if len > MAX_RECORD_PAYLOAD || offset + slot > SECTOR_SIZE {
+        return Ok(Slot::Dirty);
+    }
+    let mut commit = [0u8; COMMIT_LEN];
+    flash.read(
+        base + offset + RECORD_HEADER_LEN + align_up(len),
+        &mut commit,
+    )?;
+    if commit != COMMIT_MARKER {
+        return Ok(Slot::Dirty);
+    }
+    let payload = scratch.get_mut(..len).ok_or(LogError::BufferTooSmall)?;
+    if len > 0 {
+        flash.read(base + offset + RECORD_HEADER_LEN, payload)?;
+    }
+    if !hdr.matches(payload) {
+        return Ok(Slot::Dirty);
+    }
+    Ok(Slot::Record {
+        seq: hdr.seq,
+        len,
+        slot,
+    })
 }
