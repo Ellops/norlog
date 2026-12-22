@@ -10,9 +10,9 @@ Designed for microcontrollers (**ESP32-C3**, **STM32 / ARM Cortex-M**, **RP2040*
 
 ## On-Flash Format
 
-- **Sector header (16 B):** `FLG1` magic | `generation: u32` | `sector_idx: u16` | reserved `u16` | `CRC-32C`
+- **Sector header (16 B):** `FLG2` magic | `generation: u32` | `sector_idx: u16` | reserved `u16` | `CRC-32C`
 - **Record slot (4-byte aligned):**
-  1. `RecordHeader` (16 B): `seq: u64` | `len: u16` | `flags: u16` | `payload_crc32c: u32`
+  1. `RecordHeader` (16 B): `tag: "RL"` | `len: u16` | `seq: u64` | `crc32c: u32`, where the CRC covers the tag, length, sequence number and payload
   2. `payload` padded to 4-byte boundary with `0xFF`
   3. `COMMIT_MARKER` (4 B: `A5 5A 3C C3`), written **last** so a torn write prior to commit never looks valid.
 

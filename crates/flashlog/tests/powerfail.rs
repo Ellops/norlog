@@ -1,15 +1,52 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
-use flashlog::{FaultingFlash, FlashLog, MemFlash};
+use flashlog::format::{record_slot_len, SECTOR_HEADER_LEN};
+use flashlog::{FaultingFlash, FlashError, FlashLog, MemFlash, NorFlash};
 use proptest::prelude::*;
 
 const SECTORS: usize = 4;
 const SECTOR_SIZE: usize = 256;
 const TOTAL: usize = SECTORS * SECTOR_SIZE;
 
-fn read_all(
-    log: &mut FlashLog<MemFlash<SECTORS, SECTOR_SIZE, TOTAL>, SECTORS, SECTOR_SIZE>,
-) -> Vec<(u64, Vec<u8>)> {
+/// Plain RAM flash without the `1 -> 0` check, so tests can mount damaged bytes.
+struct RawFlash {
+    bytes: Vec<u8>,
+}
+
+impl NorFlash for RawFlash {
+    const WRITE_ALIGN: usize = 4;
+
+    fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), FlashError> {
+        let src = self
+            .bytes
+            .get(offset..offset + buf.len())
+            .ok_or(FlashError::OutOfBounds)?;
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), FlashError> {
+        let dst = self
+            .bytes
+            .get_mut(offset..offset + data.len())
+            .ok_or(FlashError::OutOfBounds)?;
+        for (slot, &b) in dst.iter_mut().zip(data) {
+            *slot &= b;
+        }
+        Ok(())
+    }
+
+    fn erase_sector(&mut self, sector: usize) -> Result<(), FlashError> {
+        let start = sector * SECTOR_SIZE;
+        self.bytes
+            .get_mut(start..start + SECTOR_SIZE)
+            .ok_or(FlashError::InvalidSector)?
+            .fill(0xFF);
+        Ok(())
+    }
+}
+
+fn read_all<F: NorFlash>(log: &mut FlashLog<F, SECTORS, SECTOR_SIZE>) -> Vec<(u64, Vec<u8>)> {
     let mut scratch = [0u8; 256];
     let mut out = Vec::new();
     log.iter_records(&mut scratch, |seq, payload| {
@@ -72,6 +109,36 @@ fn survives_power_cut_at_every_single_byte_offset_during_append() {
             let (lseq, llen) = recovered.latest(&mut latest_buf).unwrap().unwrap();
             assert_eq!(lseq, next_seq);
             assert_eq!(&latest_buf[..llen], b"after-recovery");
+        }
+    }
+}
+
+#[test]
+fn a_flipped_bit_never_yields_a_wrong_record_number_or_payload() {
+    let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
+    let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
+    let mut want = BTreeMap::new();
+    for i in 0u8..6 {
+        let payload = vec![i; 13];
+        want.insert(log.append(&payload).unwrap(), payload);
+    }
+    let raw = log.release().raw().to_vec();
+
+    // Flip each bit of the sector header and of all six records, one at a time. A damaged
+    // record may disappear, but nothing may come back under a wrong number or with wrong data.
+    let used = SECTOR_HEADER_LEN + 6 * record_slot_len(13);
+    for byte in 0..used {
+        for bit in 0..8 {
+            let mut bytes = raw.clone();
+            bytes[byte] ^= 1 << bit;
+            let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(RawFlash { bytes }).unwrap();
+            for (seq, payload) in read_all(&mut log) {
+                assert_eq!(
+                    want.get(&seq),
+                    Some(&payload),
+                    "byte {byte} bit {bit}: record {seq} came back wrong"
+                );
+            }
         }
     }
 }

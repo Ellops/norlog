@@ -7,7 +7,6 @@
 
 use core::fmt;
 
-use crate::crc::crc32c;
 use crate::flash::{FlashError, NorFlash};
 use crate::format::{
     align_up, record_slot_len, RecordHeader, SectorHeader, COMMIT_LEN, COMMIT_MARKER,
@@ -216,13 +215,7 @@ impl<F: NorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
         }
 
         let seq = self.next_seq;
-        let len_u16 = u16::try_from(payload.len()).map_err(|_| LogError::PayloadTooLarge)?;
-        let header = RecordHeader {
-            seq,
-            len: len_u16,
-            flags: 0,
-            payload_crc: crc32c(payload),
-        };
+        let header = RecordHeader::new(seq, payload).ok_or(LogError::PayloadTooLarge)?;
 
         let base = self.active_sector * SECTOR_SIZE + self.write_cursor;
         // 1. Write header
@@ -281,7 +274,9 @@ impl<F: NorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
                 if RecordHeader::is_erased(&hbuf) {
                     break;
                 }
-                let hdr = RecordHeader::decode(&hbuf);
+                let Some(hdr) = RecordHeader::decode(&hbuf) else {
+                    break;
+                };
                 let len = usize::from(hdr.len);
                 let slot = record_slot_len(len);
                 if len > MAX_RECORD_PAYLOAD || offset + slot > SECTOR_SIZE {
@@ -302,7 +297,7 @@ impl<F: NorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
                     self.flash
                         .read(base + offset + RECORD_HEADER_LEN, &mut scratch[..len])?;
                 }
-                if crc32c(&scratch[..len]) != hdr.payload_crc {
+                if !hdr.matches(&scratch[..len]) {
                     break;
                 }
                 visitor(hdr.seq, &scratch[..len]);
@@ -384,7 +379,9 @@ fn scan_sector<F: NorFlash, const SECTOR_SIZE: usize>(
         if RecordHeader::is_erased(&hbuf) {
             return Ok((count, max_seq, offset, false));
         }
-        let hdr = RecordHeader::decode(&hbuf);
+        let Some(hdr) = RecordHeader::decode(&hbuf) else {
+            return Ok((count, max_seq, offset, true));
+        };
         let len = usize::from(hdr.len);
         let slot = record_slot_len(len);
         if len > MAX_RECORD_PAYLOAD || offset + slot > SECTOR_SIZE {
@@ -401,7 +398,7 @@ fn scan_sector<F: NorFlash, const SECTOR_SIZE: usize>(
         if len > 0 {
             flash.read(base + offset + RECORD_HEADER_LEN, &mut scratch[..len])?;
         }
-        if crc32c(&scratch[..len]) != hdr.payload_crc {
+        if !hdr.matches(&scratch[..len]) {
             return Ok((count, max_seq, offset, true));
         }
         count += 1;
