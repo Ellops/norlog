@@ -1,0 +1,72 @@
+# flashlog
+
+A zero-allocation, `#![no_std]`, `#![forbid(unsafe_code)]`, zero-dependency **power-fail-safe NOR-flash circular record log** in Rust with CRC-32C integrity and strict round-robin wear leveling.
+
+Designed for microcontrollers (**ESP32-C3**, **STM32 / ARM Cortex-M**, **RP2040**) where sensor buffers or event logs must survive sudden brownouts and power cuts without heap allocation (`alloc` is **not** required).
+
+![flashlog wear spread, in-RAM NOR throughput, and 5,000/5,000 power-cut torture test results](docs/bench.png)
+
+*Regenerate the chart with `python bench/plot.py`.*
+
+## On-Flash Format
+
+- **Sector header (16 B):** `FLG1` magic | `generation: u32` | `sector_idx: u16` | reserved `u16` | `CRC-32C`
+- **Record slot (4-byte aligned):**
+  1. `RecordHeader` (16 B): `seq: u64` | `len: u16` | `flags: u16` | `payload_crc32c: u32`
+  2. `payload` padded to 4-byte boundary with `0xFF`
+  3. `COMMIT_MARKER` (4 B: `A5 5A 3C C3`), written **last** so a torn write prior to commit never looks valid.
+
+On `mount()`, `flashlog` validates sector headers, walks valid records in ascending generation order, skips any uncommitted or CRC-invalid tail, and rotates to the next clean sector if the active tail is dirty—ensuring future writes never violate NOR `1 -> 0` programming physics.
+
+## Usage
+
+```rust
+use flashlog::{FlashLog, MemFlash};
+
+const SECTORS: usize = 4;
+const SECTOR_SIZE: usize = 4096;
+const TOTAL: usize = SECTORS * SECTOR_SIZE;
+
+let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
+let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
+
+let seq = log.append(b"temp=27.3,vib=0.14").unwrap();
+assert_eq!(seq, 1);
+
+let mut buf = [0u8; 256];
+log.iter_records(&mut buf, |s, data| {
+    // Process each committed record in order without heap allocation.
+    let _ = (s, data);
+}).unwrap();
+```
+
+Implement the 3-method [`NorFlash`](crates/flashlog/src/flash.rs) trait (`read`, `write`, `erase_sector`) for your MCU flash driver (`esp-storage`, `embassy-embedded-hal`, etc.).
+
+## Verification & Cross-Compilation
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo check -p flashlog --no-default-features --target thumbv7em-none-eabihf
+cargo check -p flashlog --no-default-features --target riscv32imc-unknown-none-elf
+```
+
+Verified locally:
+- Exhaustive byte-by-byte power-cut test (cuts at every byte offset `0..96`, including sector rollover).
+- `proptest` state-machine equivalence against a reference ring buffer across arbitrary appends and remounts.
+- Host torture harness: **5,000 / 5,000 randomized power cuts survived, 0 corruptions**.
+- Wear leveling: **min 160 / max 161 erases (`delta = 1`)** after 100,000 appends on 8 × 4 KiB sectors.
+- Full benchmark table in [`bench/results.md`](bench/results.md).
+
+## Limits
+
+- `MAX_RECORD_PAYLOAD` is `256` bytes (uses fixed stack staging to stay completely allocation-free).
+- `WRITE_ALIGN` is currently `4` bytes; NOR parts with larger program granules (e.g. 8 B or 16 B STM32H7 flash) would need configurable alignment constants.
+- `latest()` currently scans from oldest to newest sector; a reverse active-sector hint could speed up tail reads on large partitions.
+- No encryption at rest or hardware flash-driver bindings are bundled in `0.1.0`; those belong in the board crate.
+- Tested against a strict `1 -> 0` NOR simulator rather than physically cycling real flash silicon.
+
+## License
+
+[MIT](LICENSE)

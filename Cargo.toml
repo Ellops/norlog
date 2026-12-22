@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/flashlog", "crates/flashlog-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.88"
+authors = ["Ewerton Vasconcelos Lopes <81588048+Ellops@users.noreply.github.com>"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+pedantic = "warn"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+flashlog = { path = "crates/flashlog" }
+proptest = "1"
+
+[profile.dev.package."*"]
+debug = false
