@@ -26,6 +26,6 @@ jobs:
       - name: Test
         run: cargo test --workspace
       - name: Embedded no_std check (ARM Cortex-M)
-        run: cargo check -p flashlog --no-default-features --target thumbv7em-none-eabihf
+        run: cargo check -p flashlog --target thumbv7em-none-eabihf
       - name: Embedded no_std check (ESP32-C3 RISC-V)
-        run: cargo check -p flashlog --no-default-features --target riscv32imc-unknown-none-elf
+        run: cargo check -p flashlog --target riscv32imc-unknown-none-elf

@@ -1,4 +1,4 @@
-#![cfg_attr(not(feature = "std"), no_std)]
+#![no_std]
 #![forbid(unsafe_code)]
 //! Zero-allocation `#![no_std]` power-fail-safe NOR-flash circular record log
 //! with CRC-32C integrity and round-robin wear leveling.

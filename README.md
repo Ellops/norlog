@@ -48,8 +48,8 @@ Implement the 3-method [`NorFlash`](crates/flashlog/src/flash.rs) trait (`read`,
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo check -p flashlog --no-default-features --target thumbv7em-none-eabihf
-cargo check -p flashlog --no-default-features --target riscv32imc-unknown-none-elf
+cargo check -p flashlog --target thumbv7em-none-eabihf
+cargo check -p flashlog --target riscv32imc-unknown-none-elf
 ```
 
 Verified locally:
