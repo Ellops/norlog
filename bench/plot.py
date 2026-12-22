@@ -43,21 +43,21 @@ def main() -> None:
     style(ax1, "erase cycles (8 × 4 KiB)")
     ax1.set_title("Wear Spread (delta = 1)", loc="left", color=INK, fontsize=10, pad=6)
 
-    b2 = ax2.bar([0, 1], [6.251, 14.680], width=0.52, color=[BLUE, GREEN])
-    for bar, val in zip(b2, [6.251, 14.680]):
+    b2 = ax2.bar([0, 1], [4.35, 10.25], width=0.52, color=[BLUE, GREEN])
+    for bar, val in zip(b2, [4.35, 10.25]):
         ax2.text(bar.get_x() + bar.get_width() / 2, val + 0.4, f"{val:.2f}M/s", ha="center", fontsize=8.8, fontweight="bold", color=INK)
     ax2.set_xticks([0, 1], ["Append\n(100k × 32 B)", "Replay\n(200 passes)"])
-    ax2.set_ylim(0, 17.8)
+    ax2.set_ylim(0, 12.5)
     style(ax2, "million records / second")
     ax2.set_title("In-RAM NOR Sim Overhead", loc="left", color=INK, fontsize=10, pad=6)
 
-    b3 = ax3.bar([0, 1], [5000, 0], width=0.5, color=[GREEN, RED])
-    for bar, val in zip(b3, [5000, 0]):
-        ax3.text(bar.get_x() + bar.get_width() / 2, val + 140, f"{val:,}", ha="center", fontsize=9.5, fontweight="bold", color=INK)
-    ax3.set_xticks([0, 1], ["Survived\npower cuts", "Corruptions\nseen"])
-    ax3.set_ylim(0, 6000)
-    style(ax3, "torture test runs")
-    ax3.set_title("Power-Cut Torture (5,000)", loc="left", color=INK, fontsize=10, pad=6)
+    b3 = ax3.bar([0, 1, 2, 3], [3766, 983, 251, 0], width=0.55, color=[BLUE, BLUE, BLUE, RED])
+    for bar, val in zip(b3, [3766, 983, 251, 0]):
+        ax3.text(bar.get_x() + bar.get_width() / 2, val + 80, f"{val:,}", ha="center", fontsize=9.5, fontweight="bold", color=INK)
+    ax3.set_xticks([0, 1, 2, 3], ["Cut in\nappend", "Cut in\nerase", "Cut in\nrecovery", "Failed\nchecks"])
+    ax3.set_ylim(0, 4300)
+    style(ax3, "power cuts (5,000 boots)")
+    ax3.set_title("Power-Cut Torture: 0 failed checks", loc="left", color=INK, fontsize=10, pad=6)
 
     fig.suptitle(
         "flashlog: no_std CRC-32C circular log wear balance & power-fail torture results",

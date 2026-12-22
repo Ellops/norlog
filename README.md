@@ -4,7 +4,7 @@ A zero-allocation, `#![no_std]`, `#![forbid(unsafe_code)]`, zero-dependency **po
 
 Designed for microcontrollers (**ESP32-C3**, **STM32 / ARM Cortex-M**, **RP2040**) where sensor buffers or event logs must survive sudden brownouts and power cuts without heap allocation (`alloc` is **not** required).
 
-![flashlog wear spread, in-RAM NOR throughput, and 5,000/5,000 power-cut torture test results](docs/bench.png)
+![flashlog wear spread, in-RAM NOR throughput, and a 5,000-cut power-fail torture run with 0 failed checks](docs/bench.png)
 
 *Regenerate the chart with `python bench/plot.py`.*
 
@@ -55,7 +55,7 @@ cargo check -p flashlog --target riscv32imc-unknown-none-elf
 Verified locally:
 - Byte-by-byte power-cut test: a cut after every write byte count `0..=96` of an append and a cut during the sector erase, both mid-sector and on an append that rolls over into the oldest sector. Nothing but the oldest sector (when the rollover erased it) may be lost, and the newest record must stay.
 - `proptest` state-machine equivalence against a reference ring buffer across arbitrary appends and remounts.
-- Host torture harness: **5,000 / 5,000 randomized power cuts survived, 0 corruptions**.
+- Host torture harness (`flashlog torture --cuts 5000`): a chain of 5,000 boots on one flash part, each ending in a power cut: 3,766 during an append, 983 during a sector erase, 251 during mount's own recovery. After every boot, a clean remount checked the 60,886 acknowledged appends: **0 wrong records, 0 gaps, the newest record always present, no number reused, no sector erased to recover**.
 - Wear leveling: **min 160 / max 161 erases (`delta = 1`)** after 100,000 appends on 8 × 4 KiB sectors.
 - Full benchmark table in [`bench/results.md`](bench/results.md).
 
@@ -65,6 +65,7 @@ Verified locally:
 - `WRITE_ALIGN` is currently `4` bytes; NOR parts with larger program granules (e.g. 8 B or 16 B STM32H7 flash) would need configurable alignment constants.
 - `latest()` currently scans from oldest to newest sector; a reverse active-sector hint could speed up tail reads on large partitions.
 - No encryption at rest or hardware flash-driver bindings are bundled in `0.1.0`; those belong in the board crate.
+- A damaged bit inside a committed record is rejected by its CRC, but readers stop there, so the rest of that sector's records stay hidden (never returned wrong) until rotation erases the sector. If such damage sits in the active sector with more data after it, mount rolls to the next sector, erasing the oldest one.
 - Tested against a strict `1 -> 0` NOR simulator rather than physically cycling real flash silicon.
 
 ## License
