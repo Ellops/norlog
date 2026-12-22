@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/flashlog", "crates/flashlog-cli"]
+members = ["crates/norlog", "crates/norlog-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,7 +18,7 @@ pedantic = "warn"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
-flashlog = { path = "crates/flashlog" }
+norlog = { path = "crates/norlog" }
 proptest = "1"
 
 [profile.dev.package."*"]

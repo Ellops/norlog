@@ -1,4 +1,4 @@
-"""Render flashlog wear-leveling, power-cut survival, and in-RAM throughput chart.
+"""Render norlog wear-leveling, power-cut survival, and in-RAM throughput chart.
 
     python bench/plot.py        # writes docs/bench.png
 """
@@ -60,7 +60,7 @@ def main() -> None:
     ax3.set_title("Power-Cut Torture: 0 failed checks", loc="left", color=INK, fontsize=10, pad=6)
 
     fig.suptitle(
-        "flashlog: no_std CRC-32C circular log wear balance & power-fail torture results",
+        "norlog: no_std CRC-32C circular log wear balance & power-fail torture results",
         x=0.05,
         ha="left",
         color=INK,

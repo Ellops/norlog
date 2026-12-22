@@ -6,12 +6,12 @@
 //! # Example
 //!
 //! ```
-//! use flashlog::{FlashLog, MemFlash};
+//! use norlog::{MemFlash, NorLog};
 //!
 //! const SECTORS: usize = 4;
 //! const SECTOR_SIZE: usize = 256;
 //! let flash: MemFlash<SECTORS, SECTOR_SIZE, { SECTORS * SECTOR_SIZE }> = MemFlash::new();
-//! let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
+//! let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
 //! let seq = log.append(b"boot ok").unwrap();
 //! assert_eq!(seq, 1);
 //!
@@ -30,4 +30,4 @@ pub mod format;
 pub mod log;
 
 pub use flash::{FaultingFlash, FlashError, MemFlash, NorFlash};
-pub use log::{FlashLog, LogError, LogStats, MAX_RECORD_PAYLOAD};
+pub use log::{LogError, LogStats, NorLog, MAX_RECORD_PAYLOAD};

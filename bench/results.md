@@ -1,10 +1,10 @@
-# Measured Benchmarks & Torture Results — `flashlog`
+# Measured Benchmarks & Torture Results — `norlog`
 
-Measured on Windows 11 (AMD64), Ryzen 3 3200G, release build (`flashlog`), against the strict in-memory NOR-flash simulator (`8 sectors × 4,096 B = 32 KiB`, 4-byte write alignment, `1 -> 0` bit-clear enforcement), 2026-12-22.
+Measured on Windows 11 (AMD64), Ryzen 3 3200G, release build (`norlog`), against the strict in-memory NOR-flash simulator (`8 sectors × 4,096 B = 32 KiB`, 4-byte write alignment, `1 -> 0` bit-clear enforcement), 2026-12-22.
 
 ## Power-Cut Torture Test
 
-`flashlog torture --cuts 5000` runs 5,000 boots in a row on one flash part. Each boot arms one power cut (in a write after 0 to 399 bytes, or in the next sector erase) and appends random 0 to 64 byte records until the cut hits. The torn state goes to the next boot unrecovered. After every boot, a clean remount checks every record against what was acknowledged. The run is seeded, so it cuts at the same places every time.
+`norlog torture --cuts 5000` runs 5,000 boots in a row on one flash part. Each boot arms one power cut (in a write after 0 to 399 bytes, or in the next sector erase) and appends random 0 to 64 byte records until the cut hits. The torn state goes to the next boot unrecovered. After every boot, a clean remount checks every record against what was acknowledged. The run is seeded, so it cuts at the same places every time.
 
 | Measure | Result |
 | :--- | ---: |
@@ -36,7 +36,7 @@ The 0.1.0 code, measured in the same session, did 6.25M appends/s and 17.18M rep
 Reproduce with:
 
 ```bash
-cargo build --release -j 2 --bin flashlog
-flashlog torture --cuts 5000
-flashlog bench --records 100000
+cargo build --release -j 2 --bin norlog
+norlog torture --cuts 5000
+norlog bench --records 100000
 ```

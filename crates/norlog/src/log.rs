@@ -17,7 +17,7 @@ use crate::format::{
 /// Maximum single-record payload handled by stack staging inside `append`.
 pub const MAX_RECORD_PAYLOAD: usize = 256;
 
-/// Errors returned by [`FlashLog`] operations.
+/// Errors returned by [`NorLog`] operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogError {
     /// Underlying flash error (bounds, alignment, bit-set violation, or power cut).
@@ -50,7 +50,7 @@ impl fmt::Display for LogError {
 
 impl core::error::Error for LogError {}
 
-/// Live mount summary returned by [`FlashLog::stats`].
+/// Live mount summary returned by [`NorLog::stats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogStats {
     /// Current active sector index.
@@ -69,7 +69,7 @@ pub struct LogStats {
 ///
 /// Requires `SECTORS >= 2` so rotating off a full sector always leaves older valid sectors intact.
 #[derive(Debug)]
-pub struct FlashLog<F, const SECTORS: usize, const SECTOR_SIZE: usize> {
+pub struct NorLog<F, const SECTORS: usize, const SECTOR_SIZE: usize> {
     flash: F,
     /// Ordered ring of generation counters indexed by sector number (`0` = empty/unformatted).
     generations: [u32; SECTORS],
@@ -82,9 +82,7 @@ pub struct FlashLog<F, const SECTORS: usize, const SECTOR_SIZE: usize> {
     torn: bool,
 }
 
-impl<F: NorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
-    FlashLog<F, SECTORS, SECTOR_SIZE>
-{
+impl<F: NorFlash, const SECTORS: usize, const SECTOR_SIZE: usize> NorLog<F, SECTORS, SECTOR_SIZE> {
     /// Mounts an existing log or formats sector 0 on blank/corrupted flash.
     ///
     /// Scans all sector headers, validates CRCs, walks committed records in ascending generation

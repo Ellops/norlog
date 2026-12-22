@@ -1,10 +1,10 @@
-# flashlog
+# norlog
 
 A zero-allocation, `#![no_std]`, `#![forbid(unsafe_code)]`, zero-dependency **power-fail-safe NOR-flash circular record log** in Rust with CRC-32C integrity and strict round-robin wear leveling.
 
 Designed for microcontrollers (**ESP32-C3**, **STM32 / ARM Cortex-M**, **RP2040**) where sensor buffers or event logs must survive sudden brownouts and power cuts without heap allocation (`alloc` is **not** required).
 
-![flashlog wear spread, in-RAM NOR throughput, and a 5,000-cut power-fail torture run with 0 failed checks](docs/bench.png)
+![norlog wear spread, in-RAM NOR throughput, and a 5,000-cut power-fail torture run with 0 failed checks](docs/bench.png)
 
 *Regenerate the chart with `python bench/plot.py`.*
 
@@ -16,19 +16,19 @@ Designed for microcontrollers (**ESP32-C3**, **STM32 / ARM Cortex-M**, **RP2040*
   2. `payload` padded to 4-byte boundary with `0xFF`
   3. `COMMIT_MARKER` (4 B: `A5 5A 3C C3`), written **last** so a torn write prior to commit never looks valid.
 
-On `mount()`, `flashlog` validates sector headers and walks valid records in ascending generation order. If a power cut left part of a record at the end of the active sector, it zeroes those bytes (NOR flash can always clear bits to 0) and keeps writing after them; readers skip zeroed words. The first zeroed word is written last, so a second cut during recovery is harmless. A power cut therefore loses only the record being written, not an older sector.
+On `mount()`, `norlog` validates sector headers and walks valid records in ascending generation order. If a power cut left part of a record at the end of the active sector, it zeroes those bytes (NOR flash can always clear bits to 0) and keeps writing after them; readers skip zeroed words. The first zeroed word is written last, so a second cut during recovery is harmless. A power cut therefore loses only the record being written, not an older sector.
 
 ## Usage
 
 ```rust
-use flashlog::{FlashLog, MemFlash};
+use norlog::{MemFlash, NorLog};
 
 const SECTORS: usize = 4;
 const SECTOR_SIZE: usize = 4096;
 const TOTAL: usize = SECTORS * SECTOR_SIZE;
 
 let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
-let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
+let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
 
 let seq = log.append(b"temp=27.3,vib=0.14").unwrap();
 assert_eq!(seq, 1);
@@ -40,7 +40,7 @@ log.iter_records(&mut buf, |s, data| {
 }).unwrap();
 ```
 
-Implement the 3-method [`NorFlash`](crates/flashlog/src/flash.rs) trait (`read`, `write`, `erase_sector`) for your MCU flash driver (`esp-storage`, `embassy-embedded-hal`, etc.).
+Implement the 3-method [`NorFlash`](crates/norlog/src/flash.rs) trait (`read`, `write`, `erase_sector`) for your MCU flash driver (`esp-storage`, `embassy-embedded-hal`, etc.).
 
 ## Verification & Cross-Compilation
 
@@ -48,14 +48,14 @@ Implement the 3-method [`NorFlash`](crates/flashlog/src/flash.rs) trait (`read`,
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo check -p flashlog --target thumbv7em-none-eabihf
-cargo check -p flashlog --target riscv32imc-unknown-none-elf
+cargo check -p norlog --target thumbv7em-none-eabihf
+cargo check -p norlog --target riscv32imc-unknown-none-elf
 ```
 
 Verified locally:
 - Byte-by-byte power-cut test: a cut after every write byte count `0..=96` of an append and a cut during the sector erase, both mid-sector and on an append that rolls over into the oldest sector. Nothing but the oldest sector (when the rollover erased it) may be lost, and the newest record must stay.
 - `proptest` state-machine equivalence against a reference ring buffer across arbitrary appends and remounts.
-- Host torture harness (`flashlog torture --cuts 5000`): a chain of 5,000 boots on one flash part, each ending in a power cut: 3,766 during an append, 983 during a sector erase, 251 during mount's own recovery. After every boot, a clean remount checked the 60,886 acknowledged appends: **0 wrong records, 0 gaps, the newest record always present, no number reused, no sector erased to recover**.
+- Host torture harness (`norlog torture --cuts 5000`): a chain of 5,000 boots on one flash part, each ending in a power cut: 3,766 during an append, 983 during a sector erase, 251 during mount's own recovery. After every boot, a clean remount checked the 60,886 acknowledged appends: **0 wrong records, 0 gaps, the newest record always present, no number reused, no sector erased to recover**.
 - Wear leveling: **min 160 / max 161 erases (`delta = 1`)** after 100,000 appends on 8 × 4 KiB sectors.
 - Full benchmark table in [`bench/results.md`](bench/results.md).
 

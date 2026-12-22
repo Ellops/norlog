@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Host torture-test, wear-leveling audit, and throughput benchmark CLI for `flashlog`.
+//! Host torture-test, wear-leveling audit, and throughput benchmark CLI for `norlog`.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-use flashlog::{FaultingFlash, FlashError, FlashLog, MemFlash, NorFlash};
+use norlog::{FaultingFlash, FlashError, MemFlash, NorFlash, NorLog};
 
 const SECTORS: usize = 8;
 const SECTOR_SIZE: usize = 4096;
@@ -15,9 +15,9 @@ const TOTAL: usize = SECTORS * SECTOR_SIZE;
 
 #[derive(Parser)]
 #[command(
-    name = "flashlog",
+    name = "norlog",
     version,
-    about = "Power-fail torture test, wear-leveling audit and benchmark for flashlog"
+    about = "Power-fail torture test, wear-leveling audit and benchmark for norlog"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -116,7 +116,7 @@ fn run_torture(cuts: usize) {
             faulting.arm_write_cut(rng.below(400));
         }
         let shared = Shared(Rc::new(RefCell::new(faulting)));
-        match FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(shared.clone()) {
+        match NorLog::<_, SECTORS, SECTOR_SIZE>::mount(shared.clone()) {
             Err(_) => tally.in_mount_recovery += 1,
             Ok(mut log) => loop {
                 let len = rng.below(65);
@@ -139,7 +139,7 @@ fn run_torture(cuts: usize) {
 
         // Check a clean remount of this state; the next boot still gets the torn one.
         let erases_before: u32 = flash.erase_counts().iter().sum();
-        let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(flash.clone()).expect("remount");
+        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash.clone()).expect("remount");
         let erased: u32 = log.flash().erase_counts().iter().sum::<u32>() - erases_before;
         if !acked.is_empty() {
             // Recovering from a cut must not cost an erase (and the oldest sector's records).
@@ -189,7 +189,7 @@ fn run_torture(cuts: usize) {
 
 fn run_bench(records: usize) {
     let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
-    let mut log = FlashLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).expect("mount");
+    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).expect("mount");
     let payload = [0x42u8; 32];
 
     let t_append = Instant::now();
