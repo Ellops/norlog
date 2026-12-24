@@ -18,7 +18,7 @@ pedantic = "warn"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
-norlog = { path = "crates/norlog" }
+norlog = { path = "crates/norlog", version = "0.1.0" }
 proptest = "1"
 
 [profile.dev.package."*"]

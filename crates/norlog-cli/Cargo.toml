@@ -1,13 +1,19 @@
 [package]
 name = "norlog-cli"
-description = "Host torture-test, wear-leveling audit and throughput benchmark CLI for norlog"
+description = "Torture test, wear audit and benchmark for the norlog flash log"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository = "https://github.com/Ellops/norlog"
+readme = "../../README.md"
+keywords = ["flash", "embedded", "testing", "cli"]
+categories = ["command-line-utilities", "embedded", "development-tools::testing"]
 
 [[bin]]
+# The library has the same name, and its documentation is the one to keep.
+doc = false
 name = "norlog"
 path = "src/main.rs"
 

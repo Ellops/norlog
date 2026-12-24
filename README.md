@@ -20,6 +20,11 @@ On `mount()`, `norlog` validates sector headers and walks valid records in ascen
 
 ## Usage
 
+```bash
+cargo add norlog
+cargo install norlog-cli   # the torture test and benchmark, on your computer
+```
+
 ```rust
 use norlog::{MemFlash, NorLog};
 
@@ -40,7 +45,7 @@ log.iter_records(&mut buf, |s, data| {
 }).unwrap();
 ```
 
-Implement the 3-method [`NorFlash`](crates/norlog/src/flash.rs) trait (`read`, `write`, `erase_sector`) for your MCU flash driver (`esp-storage`, `embassy-embedded-hal`, etc.).
+Implement the 3-method [`NorFlash`](https://docs.rs/norlog/latest/norlog/trait.NorFlash.html) trait (`read`, `write`, `erase_sector`) for your MCU flash driver (`esp-storage`, `embassy-embedded-hal`, etc.).
 
 ## Verification & Cross-Compilation
 

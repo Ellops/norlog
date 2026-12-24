@@ -1,11 +1,15 @@
 [package]
 name = "norlog"
-description = "Zero-allocation #![no_std] power-fail-safe NOR-flash circular record log with round-robin wear leveling"
+description = "Power-fail-safe circular record log for raw NOR flash, no_std and without allocation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository = "https://github.com/Ellops/norlog"
+readme = "../../README.md"
+keywords = ["flash", "embedded", "log", "wear-leveling", "no_std"]
+categories = ["embedded", "no-std::no-alloc", "filesystem"]
 
 [lints]
 workspace = true
