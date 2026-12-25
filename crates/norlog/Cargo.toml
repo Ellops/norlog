@@ -15,6 +15,7 @@ categories = ["embedded", "no-std::no-alloc", "filesystem"]
 workspace = true
 
 [dependencies]
+embedded-storage.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

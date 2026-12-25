@@ -1,9 +1,10 @@
-use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
-use std::rc::Rc;
 
+use norlog::embedded_storage::nor_flash::{
+    ErrorType, MultiwriteNorFlash, NorFlash, NorFlashErrorKind, ReadNorFlash,
+};
 use norlog::format::{record_slot_len, SECTOR_HEADER_LEN};
-use norlog::{FaultingFlash, FlashError, MemFlash, NorFlash, NorLog};
+use norlog::{FaultingFlash, LogError, MemFlash, NorLog};
 use proptest::prelude::*;
 
 const SECTORS: usize = 4;
@@ -12,13 +13,15 @@ const TOTAL: usize = SECTORS * SECTOR_SIZE;
 
 /// Plain RAM flash without the `1 -> 0` check (like real parts), so tests can mount damaged
 /// bytes. Write number `fail_at` (1-based; 0 = never) stops half-way and returns an error.
-struct RawFlash {
+///
+/// The read, write and erase sizes are free, to act as different chips.
+struct RawFlash<const READ: usize = 4, const WRITE: usize = 4, const ERASE: usize = SECTOR_SIZE> {
     bytes: Vec<u8>,
     writes: usize,
     fail_at: usize,
 }
 
-impl RawFlash {
+impl<const READ: usize, const WRITE: usize, const ERASE: usize> RawFlash<READ, WRITE, ERASE> {
     fn new(bytes: Vec<u8>) -> Self {
         Self {
             bytes,
@@ -26,70 +29,83 @@ impl RawFlash {
             fail_at: 0,
         }
     }
+
+    fn check(&self, offset: u32, len: usize, align: usize) -> Result<usize, NorFlashErrorKind> {
+        let at = offset as usize;
+        if !at.is_multiple_of(align) || !len.is_multiple_of(align) {
+            return Err(NorFlashErrorKind::NotAligned);
+        }
+        if at + len > self.bytes.len() {
+            return Err(NorFlashErrorKind::OutOfBounds);
+        }
+        Ok(at)
+    }
 }
 
-impl NorFlash for RawFlash {
-    const WRITE_ALIGN: usize = 4;
+impl<const READ: usize, const WRITE: usize, const ERASE: usize> ErrorType
+    for RawFlash<READ, WRITE, ERASE>
+{
+    type Error = NorFlashErrorKind;
+}
 
-    fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), FlashError> {
-        let src = self
-            .bytes
-            .get(offset..offset + buf.len())
-            .ok_or(FlashError::OutOfBounds)?;
-        buf.copy_from_slice(src);
+impl<const READ: usize, const WRITE: usize, const ERASE: usize> ReadNorFlash
+    for RawFlash<READ, WRITE, ERASE>
+{
+    const READ_SIZE: usize = READ;
+
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        let at = self.check(offset, bytes.len(), READ)?;
+        bytes.copy_from_slice(&self.bytes[at..at + bytes.len()]);
         Ok(())
     }
 
-    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), FlashError> {
+    fn capacity(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+impl<const READ: usize, const WRITE: usize, const ERASE: usize> NorFlash
+    for RawFlash<READ, WRITE, ERASE>
+{
+    const WRITE_SIZE: usize = WRITE;
+    const ERASE_SIZE: usize = ERASE;
+
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+        let len = (to - from) as usize;
+        let at = self.check(from, len, ERASE)?;
+        self.bytes[at..at + len].fill(0xFF);
+        Ok(())
+    }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+        let at = self.check(offset, bytes.len(), WRITE)?;
         self.writes += 1;
         let failing = self.writes == self.fail_at;
-        let dst = self
-            .bytes
-            .get_mut(offset..offset + data.len())
-            .ok_or(FlashError::OutOfBounds)?;
-        let n = if failing { data.len() / 2 } else { data.len() };
-        for (slot, &b) in dst.iter_mut().zip(&data[..n]) {
+        let n = if failing {
+            bytes.len() / 2
+        } else {
+            bytes.len()
+        };
+        for (slot, &b) in self.bytes[at..].iter_mut().zip(&bytes[..n]) {
             *slot &= b;
         }
         // Any driver error will do; the MCU keeps running afterwards.
         if failing {
-            Err(FlashError::OutOfBounds)
+            Err(NorFlashErrorKind::Other)
         } else {
             Ok(())
         }
     }
-
-    fn erase_sector(&mut self, sector: usize) -> Result<(), FlashError> {
-        let start = sector * SECTOR_SIZE;
-        self.bytes
-            .get_mut(start..start + SECTOR_SIZE)
-            .ok_or(FlashError::InvalidSector)?
-            .fill(0xFF);
-        Ok(())
-    }
 }
 
-/// Shared handle, so a test keeps the flash contents when a power cut makes `mount` fail.
-#[derive(Clone)]
-struct Shared(Rc<RefCell<FaultingFlash<SECTORS, SECTOR_SIZE, TOTAL>>>);
-
-impl NorFlash for Shared {
-    const WRITE_ALIGN: usize = 4;
-
-    fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), FlashError> {
-        self.0.borrow_mut().read(offset, buf)
-    }
-
-    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), FlashError> {
-        self.0.borrow_mut().write(offset, data)
-    }
-
-    fn erase_sector(&mut self, sector: usize) -> Result<(), FlashError> {
-        self.0.borrow_mut().erase_sector(sector)
-    }
+impl<const READ: usize, const WRITE: usize, const ERASE: usize> MultiwriteNorFlash
+    for RawFlash<READ, WRITE, ERASE>
+{
 }
 
-fn read_all<F: NorFlash, const S: usize>(log: &mut NorLog<F, SECTORS, S>) -> Vec<(u64, Vec<u8>)> {
+fn read_all<F: MultiwriteNorFlash, const S: usize>(
+    log: &mut NorLog<F, SECTORS, S>,
+) -> Vec<(u64, Vec<u8>)> {
     let mut scratch = [0u8; 256];
     let mut out = Vec::new();
     log.iter_records(&mut scratch, |seq, payload| {
@@ -104,7 +120,7 @@ fn read_all<F: NorFlash, const S: usize>(log: &mut NorLog<F, SECTORS, S>) -> Vec
 /// oldest records may go (the sector a rollover erases); the newest must stay.
 fn check_every_cut(base: &MemFlash<SECTORS, SECTOR_SIZE, TOTAL>, may_drop: usize, case: &str) {
     const NEW: &[u8] = b"power-cut-probe-payload-12345";
-    let before = read_all(&mut NorLog::<_, SECTORS, SECTOR_SIZE>::mount(base.clone()).unwrap());
+    let before = read_all(&mut NorLog::<_, SECTORS, SECTOR_SIZE>::mount(base.clone(), 0).unwrap());
     let next_seq = before.last().unwrap().0 + 1;
 
     for cut in (0..=96).map(Some).chain([None]) {
@@ -113,9 +129,10 @@ fn check_every_cut(base: &MemFlash<SECTORS, SECTOR_SIZE, TOTAL>, may_drop: usize
             Some(budget) => faulting.arm_write_cut(budget),
             None => faulting.arm_erase_cut(0),
         }
-        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(faulting).unwrap();
+        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(faulting, 0).unwrap();
         let appended = log.append(NEW).is_ok();
-        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(log.release().into_inner()).unwrap();
+        let mut log =
+            NorLog::<_, SECTORS, SECTOR_SIZE>::mount(log.release().into_inner(), 0).unwrap();
         let mut after = read_all(&mut log);
 
         if appended {
@@ -141,7 +158,7 @@ fn check_every_cut(base: &MemFlash<SECTORS, SECTOR_SIZE, TOTAL>, may_drop: usize
 
         // The recovered log keeps working across another remount.
         let seq = log.append(b"after-recovery").unwrap();
-        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(log.release()).unwrap();
+        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(log.release(), 0).unwrap();
         let last = read_all(&mut log).pop();
         assert_eq!(
             last,
@@ -156,7 +173,7 @@ fn survives_a_power_cut_at_every_byte_of_an_append() {
     // Mid-sector: 12 records of 21 bytes (unaligned, so padding is exercised) leave room in
     // sector 2 for the next append, so nothing may be lost.
     let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
-    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
+    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash, 0).unwrap();
     for i in 0u8..12 {
         log.append(&[i; 21]).unwrap();
     }
@@ -165,7 +182,7 @@ fn survives_a_power_cut_at_every_byte_of_an_append() {
     // Rollover: fill until all 4 sectors are used and the active one is full, so the next
     // append erases the oldest sector (5 records) and writes its header first.
     let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
-    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
+    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash, 0).unwrap();
     let mut i = 0u8;
     loop {
         log.append(&[i; 21]).unwrap();
@@ -177,7 +194,7 @@ fn survives_a_power_cut_at_every_byte_of_an_append() {
     }
     let base = log.release();
     let rolled = {
-        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(base.clone()).unwrap();
+        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(base.clone(), 0).unwrap();
         log.append(b"probe").unwrap();
         log.stats().generation
     };
@@ -191,7 +208,7 @@ fn survives_a_power_cut_at_every_byte_of_an_append() {
 #[test]
 fn a_flipped_bit_never_yields_a_wrong_record_number_or_payload() {
     let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
-    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
+    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash, 0).unwrap();
     let mut want = BTreeMap::new();
     for i in 0u8..6 {
         let payload = vec![i; 13];
@@ -206,7 +223,8 @@ fn a_flipped_bit_never_yields_a_wrong_record_number_or_payload() {
         for bit in 0..8 {
             let mut bytes = raw.clone();
             bytes[byte] ^= 1 << bit;
-            let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(RawFlash::new(bytes)).unwrap();
+            let mut log =
+                NorLog::<_, SECTORS, SECTOR_SIZE>::mount(<RawFlash>::new(bytes), 0).unwrap();
             for (seq, payload) in read_all(&mut log) {
                 assert_eq!(
                     want.get(&seq),
@@ -222,12 +240,12 @@ fn a_flipped_bit_never_yields_a_wrong_record_number_or_payload() {
 fn repeated_power_cuts_cost_only_the_torn_records() {
     const BIG: usize = 4096;
     let flash = MemFlash::<SECTORS, BIG, { SECTORS * BIG }>::new();
-    let mut log = NorLog::<_, SECTORS, BIG>::mount(flash).unwrap();
+    let mut log = NorLog::<_, SECTORS, BIG>::mount(flash, 0).unwrap();
     for i in 0u8..100 {
         log.append(&[i; 32]).unwrap();
     }
     let mut flash = log.release();
-    let want = read_all(&mut NorLog::<_, SECTORS, BIG>::mount(flash.clone()).unwrap());
+    let want = read_all(&mut NorLog::<_, SECTORS, BIG>::mount(flash.clone(), 0).unwrap());
     let erases = *flash.erase_counts();
 
     // 20 boots in a row, each losing power part-way through an append (the 32-byte record
@@ -235,9 +253,9 @@ fn repeated_power_cuts_cost_only_the_torn_records() {
     for boot in 0..20 {
         let mut faulting = FaultingFlash::new(flash);
         faulting.arm_write_cut(1 + boot * 5 % 51);
-        let mut log = NorLog::<_, SECTORS, BIG>::mount(faulting).unwrap();
+        let mut log = NorLog::<_, SECTORS, BIG>::mount(faulting, 0).unwrap();
         assert!(log.append(&[0xAB; 32]).is_err());
-        let mut log = NorLog::<_, SECTORS, BIG>::mount(log.release().into_inner()).unwrap();
+        let mut log = NorLog::<_, SECTORS, BIG>::mount(log.release().into_inner(), 0).unwrap();
         assert_eq!(read_all(&mut log), want, "boot {boot}");
         flash = log.release();
     }
@@ -246,14 +264,14 @@ fn repeated_power_cuts_cost_only_the_torn_records() {
         erases,
         "recovery must not erase a sector"
     );
-    let mut log = NorLog::<_, SECTORS, BIG>::mount(flash).unwrap();
+    let mut log = NorLog::<_, SECTORS, BIG>::mount(flash, 0).unwrap();
     assert_eq!(log.append(b"after the cuts").unwrap(), 101);
 }
 
 #[test]
 fn power_cut_while_recovering_a_torn_record_loses_nothing() {
     let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
-    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
+    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash, 0).unwrap();
     for i in 0u8..5 {
         log.append(&[i; 13]).unwrap();
     }
@@ -261,7 +279,7 @@ fn power_cut_while_recovering_a_torn_record_loses_nothing() {
     // Tear a 40-byte append after its header and 34 payload bytes.
     let mut faulting = FaultingFlash::new(log.release());
     faulting.arm_write_cut(50);
-    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(faulting).unwrap();
+    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(faulting, 0).unwrap();
     assert!(log.append(&[0x11; 40]).is_err());
     let torn = log.release().into_inner();
 
@@ -269,15 +287,14 @@ fn power_cut_while_recovering_a_torn_record_loses_nothing() {
     for budget in 0..=56 {
         let mut faulting = FaultingFlash::new(torn.clone());
         faulting.arm_write_cut(budget);
-        let shared = Shared(Rc::new(RefCell::new(faulting)));
-        let recovered = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(shared.clone()).is_ok();
+        let recovered = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(&mut faulting, 0).is_ok();
         assert_eq!(recovered, budget >= 52, "budget {budget}");
-        let after_cut = shared.0.borrow().clone().into_inner();
+        let after_cut = faulting.into_inner();
 
-        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(after_cut).unwrap();
+        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(after_cut, 0).unwrap();
         assert_eq!(read_all(&mut log), want, "budget {budget}");
         assert_eq!(log.append(b"next").unwrap(), 6, "budget {budget}");
-        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(log.release()).unwrap();
+        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(log.release(), 0).unwrap();
         assert_eq!(read_all(&mut log).last().unwrap(), &(6, b"next".to_vec()));
     }
 }
@@ -286,9 +303,9 @@ fn power_cut_while_recovering_a_torn_record_loses_nothing() {
 fn appends_after_a_failed_write_are_kept() {
     // Mount formats with one write; each append writes header, payload, commit marker. Write 15
     // is the payload of the 5th append: it stops half-way with an error.
-    let mut flash = RawFlash::new(vec![0xFF; TOTAL]);
+    let mut flash = <RawFlash>::new(vec![0xFF; TOTAL]);
     flash.fail_at = 1 + 4 * 3 + 2;
-    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
+    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash, 0).unwrap();
     let mut acked = BTreeMap::new();
     let mut failed = 0;
     for i in 0u8..15 {
@@ -305,7 +322,7 @@ fn appends_after_a_failed_write_are_kept() {
         read_all(&mut log).into_iter().collect::<BTreeMap<_, _>>(),
         acked
     );
-    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(log.release()).unwrap();
+    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(log.release(), 0).unwrap();
     assert_eq!(
         read_all(&mut log).into_iter().collect::<BTreeMap<_, _>>(),
         acked
@@ -315,7 +332,7 @@ fn appends_after_a_failed_write_are_kept() {
 #[test]
 fn round_robin_wear_leveling_keeps_erase_spread_at_most_one() {
     let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
-    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
+    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash, 0).unwrap();
     for i in 0u32..500 {
         log.append(&i.to_le_bytes()).unwrap();
     }
@@ -327,6 +344,76 @@ fn round_robin_wear_leveling_keeps_erase_spread_at_most_one() {
     );
 }
 
+/// Every payload length has to work with drivers that read whole words only, as `esp-storage`
+/// does, and with drivers that read and write single bytes.
+#[test]
+fn every_payload_length_comes_back_on_word_and_byte_drivers() {
+    fn check<F: MultiwriteNorFlash>(flash: F) {
+        const BIG: usize = 4096;
+        let mut log = NorLog::<_, SECTORS, BIG>::mount(flash, 0).unwrap();
+        let mut newest = [0u8; 256];
+        for len in 0..=48usize {
+            let payload: Vec<u8> = (0..len).map(|i| u8::try_from(i + len).unwrap()).collect();
+            let seq = log.append(&payload).unwrap();
+            assert_eq!(log.latest(&mut newest).unwrap(), Some((seq, len)));
+            assert_eq!(newest[..len], payload);
+        }
+        assert_eq!(read_all(&mut log).len(), 49);
+    }
+    check(<RawFlash<4, 4, 4096>>::new(vec![0xFF; SECTORS * 4096]));
+    check(<RawFlash<1, 1, 4096>>::new(vec![0xFF; SECTORS * 4096]));
+    // A sector of the log may also be several erase units of the chip.
+    check(<RawFlash<1, 4, 1024>>::new(vec![0xFF; SECTORS * 4096]));
+}
+
+/// The log lives in one partition: nothing before or after it may change, whatever is in it.
+#[test]
+fn never_touches_flash_outside_its_own_part() {
+    const START: usize = 3 * SECTOR_SIZE;
+    let mut bytes = vec![0x5A; START + TOTAL + 2 * SECTOR_SIZE];
+    let start = u32::try_from(START).unwrap();
+    for _ in 0..3 {
+        let mut log =
+            NorLog::<_, SECTORS, SECTOR_SIZE>::mount(<RawFlash>::new(bytes), start).unwrap();
+        for i in 0u8..60 {
+            log.append(&[i; 21]).unwrap();
+        }
+        let want = read_all(&mut log);
+        bytes = log.release().bytes;
+        let mut log =
+            NorLog::<_, SECTORS, SECTOR_SIZE>::mount(<RawFlash>::new(bytes), start).unwrap();
+        assert_eq!(read_all(&mut log), want);
+        bytes = log.release().bytes;
+    }
+    assert!(bytes[..START].iter().all(|&b| b == 0x5A));
+    assert!(bytes[START + TOTAL..].iter().all(|&b| b == 0x5A));
+}
+
+#[test]
+fn refuses_a_flash_it_does_not_fit_and_leaves_it_alone() {
+    fn refused<F: MultiwriteNorFlash<Error = NorFlashErrorKind>>(mut flash: F, start: u32) {
+        assert_eq!(
+            NorLog::<_, SECTORS, SECTOR_SIZE>::mount(&mut flash, start).err(),
+            Some(LogError::InvalidGeometry)
+        );
+        let mut word = [0u8; 8];
+        for at in (0..flash.capacity()).step_by(8) {
+            flash.read(u32::try_from(at).unwrap(), &mut word).unwrap();
+            assert_eq!(word, [0x5A; 8], "changed at {at}");
+        }
+    }
+    let bytes = |len: usize| vec![0x5A; len];
+    // Too small, past the end, not on an erase boundary, and an end above 4 GiB.
+    refused(<RawFlash>::new(bytes(TOTAL - SECTOR_SIZE)), 0);
+    refused(<RawFlash>::new(bytes(TOTAL)), 256);
+    refused(<RawFlash>::new(bytes(2 * TOTAL)), 128);
+    refused(<RawFlash>::new(bytes(TOTAL)), u32::MAX - 255);
+    // Erases more than one sector of the log at a time, or writes 8 bytes at least.
+    refused(<RawFlash<4, 4, 512>>::new(bytes(2 * TOTAL)), 0);
+    refused(<RawFlash<4, 8>>::new(bytes(TOTAL)), 0);
+    refused(<RawFlash<8, 4>>::new(bytes(TOTAL)), 0);
+}
+
 proptest! {
     #[test]
     fn matches_reference_ring_across_random_appends_and_remounts(
@@ -336,7 +423,7 @@ proptest! {
         )
     ) {
         let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
-        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
+        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash, 0).unwrap();
         let mut expected_all: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
 
         for (payload, do_remount) in ops {
@@ -344,7 +431,7 @@ proptest! {
             expected_all.push_back((seq, payload));
             if do_remount {
                 let raw = log.release();
-                log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(raw).unwrap();
+                log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(raw, 0).unwrap();
             }
         }
 

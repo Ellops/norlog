@@ -1,18 +1,23 @@
-//! NOR-flash hardware abstraction plus realistic in-memory and power-faulting test backends.
+//! In-memory NOR flash for tests: a strict simulator and one that loses power on command.
+//!
+//! Both implement the `embedded-storage` traits, like the drivers of real chips.
 
 use core::fmt;
 
-/// Errors returned by a [`NorFlash`] backend.
+use embedded_storage::nor_flash::{
+    check_erase, check_read, check_write, ErrorType, MultiwriteNorFlash, NorFlash, NorFlashError,
+    NorFlashErrorKind, ReadNorFlash,
+};
+
+/// Errors of the simulated flash parts [`MemFlash`] and [`FaultingFlash`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlashError {
     /// Offset or slice length exceeded flash bounds.
     OutOfBounds,
-    /// Write or erase offset/length violated [`NorFlash::WRITE_ALIGN`].
+    /// Offset or length is not a multiple of the read, write or erase size.
     Unaligned,
     /// Attempted a `0 -> 1` bit transition without erasing the sector first.
     BitSetViolation,
-    /// Sector index exceeded the partition's sector count.
-    InvalidSector,
     /// Simulated sudden power failure interrupted the flash operation.
     PowerCut,
 }
@@ -21,11 +26,10 @@ impl fmt::Display for FlashError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::OutOfBounds => f.write_str("flash access out of bounds"),
-            Self::Unaligned => f.write_str("flash write/erase misaligned"),
+            Self::Unaligned => f.write_str("flash access misaligned"),
             Self::BitSetViolation => {
                 f.write_str("NOR flash cannot flip 0 bits back to 1 without erase")
             }
-            Self::InvalidSector => f.write_str("invalid flash sector index"),
             Self::PowerCut => f.write_str("simulated power cut"),
         }
     }
@@ -33,31 +37,29 @@ impl fmt::Display for FlashError {
 
 impl core::error::Error for FlashError {}
 
-/// Minimal `#![no_std]` abstraction over a uniform-sector NOR-flash partition.
-pub trait NorFlash {
-    /// Minimum programmable write alignment in bytes (e.g. `4` on ESP32-C3 / STM32F4).
-    const WRITE_ALIGN: usize;
+impl NorFlashError for FlashError {
+    fn kind(&self) -> NorFlashErrorKind {
+        match self {
+            Self::OutOfBounds => NorFlashErrorKind::OutOfBounds,
+            Self::Unaligned => NorFlashErrorKind::NotAligned,
+            Self::BitSetViolation | Self::PowerCut => NorFlashErrorKind::Other,
+        }
+    }
+}
 
-    /// Reads `buf.len()` bytes starting at absolute byte `offset`.
-    ///
-    /// # Errors
-    /// Returns [`FlashError::OutOfBounds`] if the slice exceeds the partition.
-    fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), FlashError>;
-
-    /// Programs `data` at absolute byte `offset`, only clearing `1 -> 0` bits.
-    ///
-    /// # Errors
-    /// Returns [`FlashError`] on bounds, alignment, or `0 -> 1` NOR physics violations.
-    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), FlashError>;
-
-    /// Erases an entire sector back to `0xFF`.
-    ///
-    /// # Errors
-    /// Returns [`FlashError::InvalidSector`] when `sector` is out of range.
-    fn erase_sector(&mut self, sector: usize) -> Result<(), FlashError>;
+impl From<NorFlashErrorKind> for FlashError {
+    fn from(kind: NorFlashErrorKind) -> Self {
+        match kind {
+            NorFlashErrorKind::NotAligned => Self::Unaligned,
+            // The bounds and alignment checks return no other kind.
+            _ => Self::OutOfBounds,
+        }
+    }
 }
 
 /// Strict NOR-flash simulator enforcing `1 -> 0` writes, `0xFF` erase state, and erase counters.
+///
+/// Reads and writes have to be aligned to 4 bytes, as with `esp-storage` on an ESP32.
 #[derive(Debug, Clone)]
 pub struct MemFlash<const SECTORS: usize, const SECTOR_SIZE: usize, const TOTAL: usize> {
     bytes: [u8; TOTAL],
@@ -120,35 +122,49 @@ impl<const SECTORS: usize, const SECTOR_SIZE: usize, const TOTAL: usize> Default
     }
 }
 
-impl<const SECTORS: usize, const SECTOR_SIZE: usize, const TOTAL: usize> NorFlash
+impl<const SECTORS: usize, const SECTOR_SIZE: usize, const TOTAL: usize> ErrorType
     for MemFlash<SECTORS, SECTOR_SIZE, TOTAL>
 {
-    const WRITE_ALIGN: usize = 4;
+    type Error = FlashError;
+}
 
-    fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), FlashError> {
-        let end = offset
-            .checked_add(buf.len())
-            .ok_or(FlashError::OutOfBounds)?;
-        if end > TOTAL {
-            return Err(FlashError::OutOfBounds);
-        }
-        buf.copy_from_slice(&self.bytes[offset..end]);
+impl<const SECTORS: usize, const SECTOR_SIZE: usize, const TOTAL: usize> ReadNorFlash
+    for MemFlash<SECTORS, SECTOR_SIZE, TOTAL>
+{
+    const READ_SIZE: usize = 4;
+
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), FlashError> {
+        check_read(self, offset, bytes.len())?;
+        let at = offset as usize;
+        bytes.copy_from_slice(&self.bytes[at..at + bytes.len()]);
         Ok(())
     }
 
-    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), FlashError> {
-        if !offset.is_multiple_of(Self::WRITE_ALIGN)
-            || !data.len().is_multiple_of(Self::WRITE_ALIGN)
-        {
-            return Err(FlashError::Unaligned);
+    fn capacity(&self) -> usize {
+        TOTAL
+    }
+}
+
+impl<const SECTORS: usize, const SECTOR_SIZE: usize, const TOTAL: usize> NorFlash
+    for MemFlash<SECTORS, SECTOR_SIZE, TOTAL>
+{
+    const WRITE_SIZE: usize = 4;
+    const ERASE_SIZE: usize = SECTOR_SIZE;
+
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), FlashError> {
+        check_erase(self, from, to)?;
+        let (from, to) = (from as usize, to as usize);
+        self.bytes[from..to].fill(0xFF);
+        for count in &mut self.erase_counts[from / SECTOR_SIZE..to / SECTOR_SIZE] {
+            *count = count.saturating_add(1);
         }
-        let end = offset
-            .checked_add(data.len())
-            .ok_or(FlashError::OutOfBounds)?;
-        if end > TOTAL {
-            return Err(FlashError::OutOfBounds);
-        }
-        for (slot, &b) in self.bytes[offset..end].iter_mut().zip(data.iter()) {
+        Ok(())
+    }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), FlashError> {
+        check_write(self, offset, bytes.len())?;
+        let at = offset as usize;
+        for (slot, &b) in self.bytes[at..at + bytes.len()].iter_mut().zip(bytes) {
             // In real NOR flash, programming can only clear bits from 1 to 0.
             if (!*slot & b) != 0 {
                 return Err(FlashError::BitSetViolation);
@@ -157,16 +173,11 @@ impl<const SECTORS: usize, const SECTOR_SIZE: usize, const TOTAL: usize> NorFlas
         }
         Ok(())
     }
+}
 
-    fn erase_sector(&mut self, sector: usize) -> Result<(), FlashError> {
-        if sector >= SECTORS {
-            return Err(FlashError::InvalidSector);
-        }
-        let start = sector * SECTOR_SIZE;
-        self.bytes[start..start + SECTOR_SIZE].fill(0xFF);
-        self.erase_counts[sector] = self.erase_counts[sector].saturating_add(1);
-        Ok(())
-    }
+impl<const SECTORS: usize, const SECTOR_SIZE: usize, const TOTAL: usize> MultiwriteNorFlash
+    for MemFlash<SECTORS, SECTOR_SIZE, TOTAL>
+{
 }
 
 /// Wrapper around [`MemFlash`] that simulates a sudden power loss after programming
@@ -214,51 +225,67 @@ impl<const SECTORS: usize, const SECTOR_SIZE: usize, const TOTAL: usize>
     }
 }
 
+impl<const SECTORS: usize, const SECTOR_SIZE: usize, const TOTAL: usize> ErrorType
+    for FaultingFlash<SECTORS, SECTOR_SIZE, TOTAL>
+{
+    type Error = FlashError;
+}
+
+impl<const SECTORS: usize, const SECTOR_SIZE: usize, const TOTAL: usize> ReadNorFlash
+    for FaultingFlash<SECTORS, SECTOR_SIZE, TOTAL>
+{
+    const READ_SIZE: usize = 4;
+
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), FlashError> {
+        self.inner.read(offset, bytes)
+    }
+
+    fn capacity(&self) -> usize {
+        TOTAL
+    }
+}
+
 impl<const SECTORS: usize, const SECTOR_SIZE: usize, const TOTAL: usize> NorFlash
     for FaultingFlash<SECTORS, SECTOR_SIZE, TOTAL>
 {
-    const WRITE_ALIGN: usize = 4;
+    const WRITE_SIZE: usize = 4;
+    const ERASE_SIZE: usize = SECTOR_SIZE;
 
-    fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), FlashError> {
-        self.inner.read(offset, buf)
-    }
-
-    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), FlashError> {
-        if let Some(budget) = self.bytes_until_cut {
-            let remaining = budget.saturating_sub(self.bytes_written);
-            if remaining < data.len() {
-                // Simulate torn write: write the prefix byte-by-byte (only 1->0) then drop power.
-                let end = offset
-                    .checked_add(remaining)
-                    .ok_or(FlashError::OutOfBounds)?;
-                if end > TOTAL {
-                    return Err(FlashError::OutOfBounds);
-                }
-                for (slot, &b) in self.inner.bytes[offset..end]
-                    .iter_mut()
-                    .zip(data[..remaining].iter())
-                {
-                    *slot &= b;
-                }
-                self.bytes_written = budget;
-                return Err(FlashError::PowerCut);
-            }
-            self.bytes_written += data.len();
-        }
-        self.inner.write(offset, data)
-    }
-
-    fn erase_sector(&mut self, sector: usize) -> Result<(), FlashError> {
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), FlashError> {
         if let Some(target) = self.erases_until_cut {
             if self.erases_done == target {
-                // Simulate half-erased sector corrupted with partial 0xFF / old data.
-                let start = sector * SECTOR_SIZE;
+                check_erase(self, from, to)?;
+                // Simulate a half-erased sector: 0xFF first, old data after it.
+                let start = from as usize;
                 self.inner.bytes[start..start + (SECTOR_SIZE / 2)].fill(0xFF);
                 self.erases_done += 1;
                 return Err(FlashError::PowerCut);
             }
             self.erases_done += 1;
         }
-        self.inner.erase_sector(sector)
+        self.inner.erase(from, to)
     }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), FlashError> {
+        if let Some(budget) = self.bytes_until_cut {
+            let remaining = budget.saturating_sub(self.bytes_written);
+            if remaining < bytes.len() {
+                check_write(self, offset, bytes.len())?;
+                // Simulate torn write: write the prefix byte-by-byte (only 1->0) then drop power.
+                let at = offset as usize;
+                for (slot, &b) in self.inner.bytes[at..].iter_mut().zip(&bytes[..remaining]) {
+                    *slot &= b;
+                }
+                self.bytes_written = budget;
+                return Err(FlashError::PowerCut);
+            }
+            self.bytes_written += bytes.len();
+        }
+        self.inner.write(offset, bytes)
+    }
+}
+
+impl<const SECTORS: usize, const SECTOR_SIZE: usize, const TOTAL: usize> MultiwriteNorFlash
+    for FaultingFlash<SECTORS, SECTOR_SIZE, TOTAL>
+{
 }

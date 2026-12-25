@@ -1,13 +1,11 @@
 #![forbid(unsafe_code)]
 //! Host torture-test, wear-leveling audit, and throughput benchmark CLI for `norlog`.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-use norlog::{FaultingFlash, FlashError, MemFlash, NorFlash, NorLog};
+use norlog::{FaultingFlash, MemFlash, NorLog};
 
 const SECTORS: usize = 8;
 const SECTOR_SIZE: usize = 4096;
@@ -50,26 +48,6 @@ fn main() {
 
 type Faulting = FaultingFlash<SECTORS, SECTOR_SIZE, TOTAL>;
 type Flash = MemFlash<SECTORS, SECTOR_SIZE, TOTAL>;
-
-/// Shared handle, so the flash contents survive a power cut that makes `mount` fail.
-#[derive(Clone)]
-struct Shared(Rc<RefCell<Faulting>>);
-
-impl NorFlash for Shared {
-    const WRITE_ALIGN: usize = 4;
-
-    fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), FlashError> {
-        self.0.borrow_mut().read(offset, buf)
-    }
-
-    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), FlashError> {
-        self.0.borrow_mut().write(offset, data)
-    }
-
-    fn erase_sector(&mut self, sector: usize) -> Result<(), FlashError> {
-        self.0.borrow_mut().erase_sector(sector)
-    }
-}
 
 /// Deterministic 64-bit LCG, so every run cuts at the same places.
 struct Rng(u64);
@@ -115,8 +93,7 @@ fn run_torture(cuts: usize) {
         } else {
             faulting.arm_write_cut(rng.below(400));
         }
-        let shared = Shared(Rc::new(RefCell::new(faulting)));
-        match NorLog::<_, SECTORS, SECTOR_SIZE>::mount(shared.clone()) {
+        match NorLog::<_, SECTORS, SECTOR_SIZE>::mount(&mut faulting, 0) {
             Err(_) => tally.in_mount_recovery += 1,
             Ok(mut log) => loop {
                 let len = rng.below(65);
@@ -135,11 +112,11 @@ fn run_torture(cuts: usize) {
                 }
             },
         }
-        flash = shared.0.borrow().clone().into_inner();
+        flash = faulting.into_inner();
 
         // Check a clean remount of this state; the next boot still gets the torn one.
         let erases_before: u32 = flash.erase_counts().iter().sum();
-        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash.clone()).expect("remount");
+        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash.clone(), 0).expect("remount");
         let erased: u32 = log.flash().erase_counts().iter().sum::<u32>() - erases_before;
         if !acked.is_empty() {
             // Recovering from a cut must not cost an erase (and the oldest sector's records).
@@ -189,7 +166,7 @@ fn run_torture(cuts: usize) {
 
 fn run_bench(records: usize) {
     let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
-    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).expect("mount");
+    let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash, 0).expect("mount");
     let payload = [0x42u8; 32];
 
     let t_append = Instant::now();
