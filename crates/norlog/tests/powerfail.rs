@@ -414,7 +414,110 @@ fn refuses_a_flash_it_does_not_fit_and_leaves_it_alone() {
     refused(<RawFlash<8, 4>>::new(bytes(TOTAL)), 0);
 }
 
+/// A power cut as the `MultiwriteNorFlash` contract describes it: in the interrupted write, any
+/// of the bits that should become 0 may or may not have done so. An interrupted erase leaves
+/// anything at all in the sector.
+struct Undefined {
+    flash: RawFlash,
+    /// Operations left before the cut.
+    left: usize,
+    random: u64,
+}
+
+impl Undefined {
+    fn random_byte(&mut self) -> u8 {
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        self.random.to_le_bytes()[4]
+    }
+}
+
+impl ErrorType for Undefined {
+    type Error = NorFlashErrorKind;
+}
+
+impl ReadNorFlash for Undefined {
+    const READ_SIZE: usize = 4;
+
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        self.flash.read(offset, bytes)
+    }
+
+    fn capacity(&self) -> usize {
+        self.flash.capacity()
+    }
+}
+
+impl NorFlash for Undefined {
+    const WRITE_SIZE: usize = 4;
+    const ERASE_SIZE: usize = SECTOR_SIZE;
+
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+        if self.left == 0 {
+            for at in from as usize..to as usize {
+                // Some bits are erased already, some are not, and a few have neither value.
+                let byte = self.random_byte();
+                self.flash.bytes[at] |= byte;
+                if byte < 8 {
+                    self.flash.bytes[at] = self.random_byte();
+                }
+            }
+            return Err(NorFlashErrorKind::Other);
+        }
+        self.left -= 1;
+        self.flash.erase(from, to)
+    }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+        if self.left == 0 {
+            let torn: Vec<u8> = bytes.iter().map(|&b| b | self.random_byte()).collect();
+            self.flash.write(offset, &torn)?;
+            return Err(NorFlashErrorKind::Other);
+        }
+        self.left -= 1;
+        self.flash.write(offset, bytes)
+    }
+}
+
+impl MultiwriteNorFlash for Undefined {}
+
 proptest! {
+    /// Boots in a row, each ending in a cut that leaves undefined bits behind. No record may
+    /// come back wrong, and every acknowledged one of the newer sectors has to be there.
+    #[test]
+    fn undefined_bits_after_a_cut_never_yield_a_wrong_record(
+        cuts in proptest::collection::vec((0usize..40, 1u64..), 1..60)
+    ) {
+        let mut flash = <RawFlash>::new(vec![0xFF; TOTAL]);
+        let mut tried: BTreeMap<u64, Vec<Vec<u8>>> = BTreeMap::new();
+        let mut newest_acked = 0;
+        for (left, random) in cuts {
+            let mut cut = Undefined { flash, left, random };
+            if let Ok(mut log) = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(&mut cut, 0) {
+                loop {
+                    let next = log.stats().next_seq;
+                    let payload = next.wrapping_mul(random).to_le_bytes()[..usize::try_from(random % 9).unwrap()].to_vec();
+                    // A cut in the last write may leave a complete record without an answer.
+                    tried.entry(next).or_default().push(payload.clone());
+                    match log.append(&payload) {
+                        Ok(seq) => newest_acked = seq,
+                        Err(_) => break,
+                    }
+                }
+            }
+            flash = cut.flash;
+            let copy = <RawFlash>::new(flash.bytes.clone());
+            let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(copy, 0).unwrap();
+            let got = read_all(&mut log);
+            for (seq, payload) in &got {
+                prop_assert!(tried.get(seq).is_some_and(|all| all.contains(payload)));
+            }
+            prop_assert!(got.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            prop_assert!(newest_acked == 0 || got.iter().any(|(seq, _)| *seq == newest_acked));
+        }
+    }
+
     #[test]
     fn matches_reference_ring_across_random_appends_and_remounts(
         ops in proptest::collection::vec(
