@@ -1,0 +1,27 @@
+# Not part of the workspace: it has another target, and needs a newer Rust than the library.
+[package]
+name = "esp32c3"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "norlog in its own partition of an ESP32-C3, and a test with resets at random moments"
+
+[workspace]
+
+[dependencies]
+norlog = { path = "../../crates/norlog" }
+
+esp-backtrace = { version = "0.20.0", features = ["esp32c3", "panic-handler", "println"] }
+esp-bootloader-esp-idf = { version = "0.6.0", features = ["embedded-storage", "esp32c3"] }
+esp-hal = { version = "~1.2.2", features = ["esp32c3", "unstable"] }
+esp-println = { version = "0.18.0", features = ["esp32c3"] }
+esp-storage = { version = "0.10.0", features = ["esp32c3"] }
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1

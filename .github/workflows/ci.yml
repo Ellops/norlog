@@ -29,3 +29,17 @@ jobs:
         run: cargo check -p norlog --target thumbv7em-none-eabihf
       - name: Embedded no_std check (ESP32-C3 RISC-V)
         run: cargo check -p norlog --target riscv32imc-unknown-none-elf
+
+  esp32c3:
+    name: ESP32-C3 example
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv32imc-unknown-none-elf
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: examples/esp32c3
+      - run: cargo build --release --locked
+        working-directory: examples/esp32c3
