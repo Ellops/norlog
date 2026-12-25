@@ -28,8 +28,8 @@ On `mount()`, `norlog` validates sector headers and walks valid records in ascen
 ## Usage
 
 ```bash
-cargo add norlog
-cargo install norlog-cli   # the torture test and benchmark, on your computer
+cargo add --git https://github.com/Ellops/norlog norlog
+cargo install --git https://github.com/Ellops/norlog norlog-cli   # the torture test and benchmark, on your computer
 ```
 
 ```rust
