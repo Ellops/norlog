@@ -43,8 +43,8 @@ def main() -> None:
     style(ax1, "erase cycles (8 × 4 KiB)")
     ax1.set_title("Wear Spread (delta = 1)", loc="left", color=INK, fontsize=10, pad=6)
 
-    b2 = ax2.bar([0, 1], [4.35, 10.25], width=0.52, color=[BLUE, GREEN])
-    for bar, val in zip(b2, [4.35, 10.25]):
+    b2 = ax2.bar([0, 1], [4.21, 9.36], width=0.52, color=[BLUE, GREEN])
+    for bar, val in zip(b2, [4.21, 9.36]):
         ax2.text(bar.get_x() + bar.get_width() / 2, val + 0.4, f"{val:.2f}M/s", ha="center", fontsize=8.8, fontweight="bold", color=INK)
     ax2.set_xticks([0, 1], ["Append\n(100k × 32 B)", "Replay\n(200 passes)"])
     ax2.set_ylim(0, 12.5)

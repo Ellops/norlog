@@ -1,8 +1,15 @@
 # norlog
 
-A zero-allocation, `#![no_std]`, `#![forbid(unsafe_code)]`, zero-dependency **power-fail-safe NOR-flash circular record log** in Rust with CRC-32C integrity and strict round-robin wear leveling.
+A zero-allocation, `#![no_std]`, `#![forbid(unsafe_code)]` **power-fail-safe NOR-flash circular record log** in Rust with CRC-32C integrity and strict round-robin wear leveling. Its only dependency is [`embedded-storage`](https://crates.io/crates/embedded-storage), the traits that flash drivers share.
 
-Designed for microcontrollers (**ESP32-C3**, **STM32 / ARM Cortex-M**, **RP2040**) where sensor buffers or event logs must survive sudden brownouts and power cuts without heap allocation (`alloc` is **not** required).
+Designed for microcontrollers where sensor buffers or event logs must survive sudden brownouts and power cuts without heap allocation (`alloc` is **not** required).
+
+| Chip | Driver | |
+|---|---|---|
+| ESP32 family | `esp-storage`, or a partition from `esp-bootloader-esp-idf` | [example](examples/esp32c3), and the driver's own PC emulation |
+| RP2040, RP235x | `embassy-rp` | has the traits, not tried |
+| nRF52 | `embassy-nrf` | has the traits, not tried |
+| STM32 | `embassy-stm32` | **no**: the driver does not allow a second write to the same word |
 
 ![norlog wear spread, in-RAM NOR throughput, and a 5,000-cut power-fail torture run with 0 failed checks](docs/bench.png)
 
@@ -33,7 +40,7 @@ const SECTOR_SIZE: usize = 4096;
 const TOTAL: usize = SECTORS * SECTOR_SIZE;
 
 let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
-let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash).unwrap();
+let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash, 0).unwrap();
 
 let seq = log.append(b"temp=27.3,vib=0.14").unwrap();
 assert_eq!(seq, 1);
@@ -45,7 +52,17 @@ log.iter_records(&mut buf, |s, data| {
 }).unwrap();
 ```
 
-Implement the 3-method [`NorFlash`](https://docs.rs/norlog/latest/norlog/trait.NorFlash.html) trait (`read`, `write`, `erase_sector`) for your MCU flash driver (`esp-storage`, `embassy-embedded-hal`, etc.).
+`MemFlash` is the simulator for tests. On a chip, pass the flash driver and the address where the log starts:
+
+```rust,ignore
+// 32 KiB at 0x11_0000. The log erases what it finds there, so take the address from your
+// partition table. At address 0, most chips keep the bootloader.
+let mut log = NorLog::<_, 8, 4096>::mount(flash, 0x11_0000)?;
+```
+
+The driver needs the `embedded-storage` traits `NorFlash` and `MultiwriteNorFlash`, because recovery zeroes words that are already written. Pass `&mut flash` to keep the driver for other uses.
+
+[`examples/esp32c3`](examples/esp32c3) finds its partition by name, checks all records at every start and appends. `scripts/reset_test_esp32c3.py` resets the chip at random moments meanwhile.
 
 ## Verification & Cross-Compilation
 
@@ -59,6 +76,8 @@ cargo check -p norlog --target riscv32imc-unknown-none-elf
 
 Verified locally:
 - Byte-by-byte power-cut test: a cut after every write byte count `0..=96` of an append and a cut during the sector erase, both mid-sector and on an append that rolls over into the oldest sector. Nothing but the oldest sector (when the rollover erased it) may be lost, and the newest record must stay.
+- Power cuts as the `MultiwriteNorFlash` contract describes them: any bit of the interrupted write may or may not be cleared, and an interrupted erase leaves anything. 100,000 random chains of cuts: no wrong record, and the newest acknowledged one always there.
+- `esp-storage` 0.11 in its PC emulation: 200 mounts and 3,400 records of 0 to 256 bytes.
 - `proptest` state-machine equivalence against a reference ring buffer across arbitrary appends and remounts.
 - Host torture harness (`norlog torture --cuts 5000`): a chain of 5,000 boots on one flash part, each ending in a power cut: 3,766 during an append, 983 during a sector erase, 251 during mount's own recovery. After every boot, a clean remount checked the 60,886 acknowledged appends: **0 wrong records, 0 gaps, the newest record always present, no number reused, no sector erased to recover**.
 - Wear leveling: **min 160 / max 161 erases (`delta = 1`)** after 100,000 appends on 8 × 4 KiB sectors.
@@ -67,11 +86,13 @@ Verified locally:
 ## Limits
 
 - `MAX_RECORD_PAYLOAD` is `256` bytes (uses fixed stack staging to stay completely allocation-free).
-- `WRITE_ALIGN` is currently `4` bytes; NOR parts with larger program granules (e.g. 8 B or 16 B STM32H7 flash) would need configurable alignment constants.
+- The flash has to write units of 4 bytes or less, and allow a second write to the same word. Flash with error correction, as in many STM32, allows neither.
+- nRF52 chips allow two writes per word between erases. Normal use and one recovery need two; a power cut during a recovery needs a third for a few words.
+- Blocking drivers only, no `embedded-storage-async`.
 - `latest()` currently scans from oldest to newest sector; a reverse active-sector hint could speed up tail reads on large partitions.
-- No encryption at rest or hardware flash-driver bindings are bundled in `0.1.0`; those belong in the board crate.
+- No encryption at rest.
 - A damaged bit inside a committed record is rejected by its CRC, but readers stop there, so the rest of that sector's records stay hidden (never returned wrong) until rotation erases the sector. If such damage sits in the active sector with more data after it, mount rolls to the next sector, erasing the oldest one.
-- Tested against a strict `1 -> 0` NOR simulator rather than physically cycling real flash silicon.
+- Tested against simulated flash. The ESP32-C3 example builds, but no real flash chip has been through a power-cut test yet.
 
 ## License
 

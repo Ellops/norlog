@@ -1,6 +1,6 @@
 # Measured Benchmarks & Torture Results — `norlog`
 
-Measured on Windows 11 (AMD64), Ryzen 3 3200G, release build (`norlog`), against the strict in-memory NOR-flash simulator (`8 sectors × 4,096 B = 32 KiB`, 4-byte write alignment, `1 -> 0` bit-clear enforcement), 2026-12-22.
+Measured on Windows 11 (AMD64), Ryzen 3 3200G, release build (`norlog`), against the strict in-memory NOR-flash simulator (`8 sectors × 4,096 B = 32 KiB`, 4-byte write alignment, `1 -> 0` bit-clear enforcement), 2026-12-25.
 
 ## Power-Cut Torture Test
 
@@ -23,13 +23,15 @@ The same run on the 0.1.0 code fails: 4,919 recoveries erased a sector, and the 
 | Metric | Measured Value |
 | :--- | ---: |
 | Records appended | 100,000 |
-| Append throughput (in-RAM NOR sim, best of 7 runs) | **4.35M records/s** |
+| Append throughput (in-RAM NOR sim, best of 9 runs) | **4.21M records/s** |
 | Live records retained at end | 550 |
 | Replay records scanned (200 passes) | 110,000 |
-| Replay throughput (in-RAM NOR sim, best of 7 runs) | **10.25M records/s** |
+| Replay throughput (in-RAM NOR sim, best of 9 runs) | **9.36M records/s** |
 | Min / Max sector erases | **160 / 161** (`delta = 1`) |
 
-The 0.1.0 code, measured in the same session, did 6.25M appends/s and 17.18M replayed records/s. Since then the checksum covers each record's header as well, and readers skip zeroed words.
+Before the change to the `embedded-storage` traits, measured in turns in the same session: 4.55M appends/s and 11.31M replayed records/s. Payloads are now read in whole words, and every access is checked for alignment.
+
+The 0.1.0 code did 6.25M and 17.18M on 2026-12-22, against 4.35M and 10.25M for its successor in that session. The difference is a checksum that covers each record's header as well, and readers that skip zeroed words.
 
 *Note: real hardware NOR flash is bounded by physical page-program and sector-erase latencies (typically tens of milliseconds per 4 KiB erase). These numbers measure the protocol, CRC-32C, and wear-leveling logic overhead only.*
 

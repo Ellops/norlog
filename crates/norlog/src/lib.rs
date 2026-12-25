@@ -26,6 +26,9 @@
 //! }).unwrap();
 //! assert_eq!(count, 1);
 //! ```
+//!
+//! On a chip, pass the flash driver and the start address of the log. The log erases what it
+//! finds there, so take the address from your partition table.
 
 pub mod crc;
 pub mod flash;
