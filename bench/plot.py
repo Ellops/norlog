@@ -51,8 +51,8 @@ def main() -> None:
     style(ax2, "million records / second")
     ax2.set_title("In-RAM NOR Sim Overhead", loc="left", color=INK, fontsize=10, pad=6)
 
-    b3 = ax3.bar([0, 1, 2, 3], [3766, 983, 251, 0], width=0.55, color=[BLUE, BLUE, BLUE, RED])
-    for bar, val in zip(b3, [3766, 983, 251, 0]):
+    b3 = ax3.bar([0, 1, 2, 3], [3743, 1007, 250, 0], width=0.55, color=[BLUE, BLUE, BLUE, RED])
+    for bar, val in zip(b3, [3743, 1007, 250, 0]):
         ax3.text(bar.get_x() + bar.get_width() / 2, val + 80, f"{val:,}", ha="center", fontsize=9.5, fontweight="bold", color=INK)
     ax3.set_xticks([0, 1, 2, 3], ["Cut in\nappend", "Cut in\nerase", "Cut in\nrecovery", "Failed\nchecks"])
     ax3.set_ylim(0, 4300)

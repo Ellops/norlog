@@ -25,6 +25,8 @@ Designed for microcontrollers where sensor buffers or event logs must survive su
 
 On `mount()`, `norlog` validates sector headers and walks valid records in ascending generation order. If a power cut left part of a record at the end of the active sector, it zeroes those bytes (NOR flash can always clear bits to 0) and keeps writing after them; readers skip zeroed words. The first zeroed word is written last, so a second cut during recovery is harmless. A power cut therefore loses only the record being written, not an older sector.
 
+Torn records take up space like whole ones. A sector that holds nothing else is erased and used again, so even a thousand cuts in a row, as an empty battery makes them, cost at most the oldest sector, and the numbers go on.
+
 ## Usage
 
 ```bash
@@ -76,10 +78,12 @@ cargo check -p norlog --target riscv32imc-unknown-none-elf
 
 Verified locally:
 - Byte-by-byte power-cut test: a cut after every write byte count `0..=96` of an append and a cut during the sector erase, both mid-sector and on an append that rolls over into the oldest sector. Nothing but the oldest sector (when the rollover erased it) may be lost, and the newest record must stay.
-- Power cuts as the `MultiwriteNorFlash` contract describes them: any bit of the interrupted write may or may not be cleared, and an interrupted erase leaves anything. 100,000 random chains of cuts: no wrong record, and the newest acknowledged one always there.
+- Power cuts as the `MultiwriteNorFlash` contract describes them: any bit of the interrupted write may or may not be cleared, and an interrupted erase leaves anything. 100,000 random chains of cuts: no wrong record, no number used twice, and every acknowledged record there, except in the oldest sector.
+- 1,000 power cuts in a row, each during the first append after a start.
+- A driver that returns errors at random while the device keeps running, in 20,000 random runs: readers see the acknowledged records and nothing else.
 - `esp-storage` 0.11 in its PC emulation: 200 mounts and 3,400 records of 0 to 256 bytes.
 - `proptest` state-machine equivalence against a reference ring buffer across arbitrary appends and remounts.
-- Host torture harness (`norlog torture --cuts 5000`): a chain of 5,000 boots on one flash part, each ending in a power cut: 3,766 during an append, 983 during a sector erase, 251 during mount's own recovery. After every boot, a clean remount checked the 60,886 acknowledged appends: **0 wrong records, 0 gaps, the newest record always present, no number reused, no sector erased to recover**.
+- Host torture harness (`norlog torture --cuts 5000`): a chain of 5,000 boots on one flash part, each ending in a power cut: 3,743 during an append, 1,007 during a sector erase, 250 during mount's own recovery. After every boot, a clean remount checked the 60,071 acknowledged appends: **0 wrong records, 0 gaps, the newest record always present, no number reused, no sector erased to recover**.
 - Wear leveling: **min 160 / max 161 erases (`delta = 1`)** after 100,000 appends on 8 × 4 KiB sectors.
 - Full benchmark table in [`bench/results.md`](bench/results.md).
 
@@ -91,7 +95,8 @@ Verified locally:
 - Blocking drivers only, no `embedded-storage-async`.
 - `latest()` currently scans from oldest to newest sector; a reverse active-sector hint could speed up tail reads on large partitions.
 - No encryption at rest.
-- A damaged bit inside a committed record is rejected by its CRC, but readers stop there, so the rest of that sector's records stay hidden (never returned wrong) until rotation erases the sector. If such damage sits in the active sector with more data after it, mount rolls to the next sector, erasing the oldest one.
+- The number and size of the sectors belong to the data. A later firmware may add sectors at the end. With fewer sectors or another sector size, `mount` finds only a part of the records.
+- A damaged bit inside a committed record is rejected by its CRC, but readers stop there, so the rest of that sector's records stay hidden (never returned wrong) until rotation erases the sector. If such damage sits in the active sector with more data after it, mount rolls to the next sector, erasing the oldest one, and gives out the numbers of the hidden records again. A damaged sector header hides the whole sector.
 - Tested against simulated flash. The ESP32-C3 example builds, but no real flash chip has been through a power-cut test yet.
 
 ## License

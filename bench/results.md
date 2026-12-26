@@ -1,6 +1,6 @@
 # Measured Benchmarks & Torture Results — `norlog`
 
-Measured on Windows 11 (AMD64), Ryzen 3 3200G, release build (`norlog`), against the strict in-memory NOR-flash simulator (`8 sectors × 4,096 B = 32 KiB`, 4-byte write alignment, `1 -> 0` bit-clear enforcement), 2026-12-25.
+Measured on Windows 11 (AMD64), Ryzen 3 3200G, release build (`norlog`), against the strict in-memory NOR-flash simulator (`8 sectors × 4,096 B = 32 KiB`, 4-byte write alignment, `1 -> 0` bit-clear enforcement), 2026-12-25 and 2026-12-26.
 
 ## Power-Cut Torture Test
 
@@ -8,11 +8,11 @@ Measured on Windows 11 (AMD64), Ryzen 3 3200G, release build (`norlog`), against
 
 | Measure | Result |
 | :--- | ---: |
-| Power cuts during an append write | 3,766 |
-| Power cuts during a sector erase | 983 |
-| Power cuts during mount's recovery | 251 |
-| Appends acknowledged | 60,886 |
-| Records retained after a boot (average) | 528 |
+| Power cuts during an append write | 3,743 |
+| Power cuts during a sector erase | 1,007 |
+| Power cuts during mount's recovery | 250 |
+| Appends acknowledged | 60,071 |
+| Records retained after a boot (average) | 527 |
 | Wrong records / gaps / newest record missing / numbers reused | **0 / 0 / 0 / 0** |
 | Sectors erased to recover from a cut | **0** |
 
@@ -28,6 +28,8 @@ The same run on the 0.1.0 code fails: 4,919 recoveries erased a sector, and the 
 | Replay records scanned (200 passes) | 110,000 |
 | Replay throughput (in-RAM NOR sim, best of 9 runs) | **9.36M records/s** |
 | Min / Max sector erases | **160 / 161** (`delta = 1`) |
+
+The fixes of 2026-12-26 don't change the speed: 4.17M and 9.21M before them, 4.15M and 9.30M after, measured in turns.
 
 Before the change to the `embedded-storage` traits, measured in turns in the same session: 4.55M appends/s and 11.31M replayed records/s. Payloads are now read in whole words, and every access is checked for alignment.
 

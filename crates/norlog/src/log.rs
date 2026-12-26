@@ -122,6 +122,10 @@ impl<F: MultiwriteNorFlash, const SECTOR_SIZE: usize> Region<F, SECTOR_SIZE> {
 ///
 /// Requires `SECTORS >= 2` so rotating off a full sector always leaves older valid sectors intact.
 ///
+/// `SECTORS` and `SECTOR_SIZE` belong to the data on the flash. A later firmware may add sectors
+/// at the end. With fewer sectors or another sector size, [`mount`](Self::mount) finds only a
+/// part of the records, and can give out numbers a second time.
+///
 /// The flash has to allow a second write to the same word ([`MultiwriteNorFlash`]), because
 /// recovery zeroes the bytes that a power cut left half-written.
 #[derive(Debug)]
