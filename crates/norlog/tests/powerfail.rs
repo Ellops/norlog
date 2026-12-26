@@ -268,6 +268,49 @@ fn repeated_power_cuts_cost_only_the_torn_records() {
     assert_eq!(log.append(b"after the cuts").unwrap(), 101);
 }
 
+/// A device on an empty battery: it starts, loses power while it writes its first record, and
+/// starts again, far more often than there is space for torn records.
+#[test]
+fn a_thousand_power_cuts_in_a_row_keep_the_records_and_their_numbers() {
+    // First with sectors to spare, then with all of them in use.
+    for records in [10u64, 200] {
+        let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
+        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash, 0).unwrap();
+        for i in 0..records {
+            log.append(&i.to_le_bytes()).unwrap();
+        }
+        let mut flash = log.release();
+        let before =
+            read_all(&mut NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash.clone(), 0).unwrap());
+
+        for boot in 0..1000 {
+            let mut faulting = FaultingFlash::new(flash);
+            // Mount's recovery, the rotation and the append write up to 112 bytes; the erase of
+            // a sector is cut now and then too.
+            if boot % 7 == 3 {
+                faulting.arm_erase_cut(0);
+            }
+            faulting.arm_write_cut(1 + boot * 5 % 27);
+            if let Ok(mut log) = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(&mut faulting, 0) {
+                assert!(log.append(&[0xAB; 8]).is_err());
+            }
+            flash = faulting.into_inner();
+            let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash.clone(), 0).unwrap();
+            assert_eq!(log.stats().next_seq, records + 1, "boot {boot}");
+            let after = read_all(&mut log);
+            assert!(before.ends_with(&after), "boot {boot}: wrong records");
+            // One sector of the oldest records has to make space, and no more than that.
+            assert!(
+                after.len() + 9 >= before.len(),
+                "boot {boot}: {} left",
+                after.len()
+            );
+        }
+        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash, 0).unwrap();
+        assert_eq!(log.append(b"after the cuts").unwrap(), records + 1);
+    }
+}
+
 #[test]
 fn power_cut_while_recovering_a_torn_record_loses_nothing() {
     let flash = MemFlash::<SECTORS, SECTOR_SIZE, TOTAL>::new();
@@ -572,14 +615,16 @@ proptest! {
     }
 
     /// Boots in a row, each ending in a cut that leaves undefined bits behind. No record may
-    /// come back wrong, and every acknowledged one of the newer sectors has to be there.
+    /// come back wrong, no number may be used twice, and every acknowledged record has to be
+    /// there, except in the oldest sector, which may have been erased for new ones.
     #[test]
     fn undefined_bits_after_a_cut_never_yield_a_wrong_record(
         cuts in proptest::collection::vec((0usize..40, 1u64..), 1..60)
     ) {
         let mut flash = <RawFlash>::new(vec![0xFF; TOTAL]);
         let mut tried: BTreeMap<u64, Vec<Vec<u8>>> = BTreeMap::new();
-        let mut newest_acked = 0;
+        // The acknowledged records, each with the generation of its sector.
+        let mut acked: BTreeMap<u64, (Vec<u8>, u32)> = BTreeMap::new();
         for (left, random) in cuts {
             let mut cut = Undefined { flash, left, random };
             if let Ok(mut log) = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(&mut cut, 0) {
@@ -589,7 +634,10 @@ proptest! {
                     // A cut in the last write may leave a complete record without an answer.
                     tried.entry(next).or_default().push(payload.clone());
                     match log.append(&payload) {
-                        Ok(seq) => newest_acked = seq,
+                        Ok(seq) => {
+                            let generation = log.stats().generation;
+                            prop_assert!(acked.insert(seq, (payload, generation)).is_none());
+                        }
                         Err(_) => break,
                     }
                 }
@@ -602,7 +650,19 @@ proptest! {
                 prop_assert!(tried.get(seq).is_some_and(|all| all.contains(payload)));
             }
             prop_assert!(got.windows(2).all(|pair| pair[0].0 < pair[1].0));
-            prop_assert!(newest_acked == 0 || got.iter().any(|(seq, _)| *seq == newest_acked));
+            let stats = log.stats();
+            prop_assert_eq!(stats.live_records, got.len());
+            for (seq, (payload, generation)) in &acked {
+                prop_assert!(*seq < stats.next_seq);
+                if generation + u32::try_from(SECTORS).unwrap() > stats.generation + 1 {
+                    prop_assert!(got.contains(&(*seq, payload.clone())), "record {} is lost", seq);
+                }
+            }
+            // A cut in the last write may leave a complete record without an answer. From now on
+            // it counts.
+            for (seq, payload) in got {
+                acked.entry(seq).or_insert((payload, 0));
+            }
         }
     }
 

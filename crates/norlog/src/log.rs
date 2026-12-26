@@ -73,6 +73,8 @@ pub struct LogStats {
 #[repr(align(4))]
 struct Aligned<const N: usize>([u8; N]);
 
+const ZEROS: Aligned<64> = Aligned([0u8; 64]);
+
 /// The part of the flash that belongs to the log. Turns a sector and an offset into an address.
 #[derive(Debug)]
 struct Region<F, const SECTOR_SIZE: usize> {
@@ -417,6 +419,19 @@ impl<F: MultiwriteNorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
         }
     }
 
+    /// Whether a reader finds any record in `sector`.
+    fn has_record(&mut self, sector: usize) -> Result<bool, LogError<F::Error>> {
+        let mut scratch = Aligned([0u8; MAX_RECORD_PAYLOAD]);
+        let mut offset = SECTOR_HEADER_LEN;
+        loop {
+            match read_slot(&mut self.region, sector, offset, &mut scratch.0)? {
+                Slot::Record { .. } => return Ok(true),
+                Slot::Dead => offset += ALIGN,
+                Slot::End | Slot::Dirty => return Ok(false),
+            }
+        }
+    }
+
     /// Makes torn bytes at the write cursor skippable, or rolls to the next sector if they
     /// are not a torn tail.
     fn recover_tail(&mut self) -> Result<(), LogError<F::Error>> {
@@ -433,7 +448,6 @@ impl<F: MultiwriteNorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
     /// Returns `false`, changing nothing, if written bytes reach further than one record slot
     /// past `offset`: that is damage in the middle of the sector, not a torn tail.
     fn bury_tail(&mut self, offset: usize) -> Result<bool, LogError<F::Error>> {
-        const ZEROS: Aligned<64> = Aligned([0u8; 64]);
         let sector = self.active_sector;
         let limit = (offset + record_slot_len(MAX_RECORD_PAYLOAD)).min(SECTOR_SIZE);
 
@@ -476,14 +490,28 @@ impl<F: MultiwriteNorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
 
     /// Strict round-robin sector rotation: erases `(active + 1) % SECTORS` (always the oldest
     /// sector), stamps `active_generation + 1`, and updates `live_records`.
+    ///
+    /// An active sector without a single record, only torn ones, is erased and used again
+    /// instead. Otherwise a row of power cuts, as an empty battery makes them, would erase one
+    /// sector of good records after the other, and in the end the record numbers with them.
     fn rotate_sector(&mut self) -> Result<(), LogError<F::Error>> {
-        let next_sec = (self.active_sector + 1) % SECTORS;
+        let next_sec = if self.has_record(self.active_sector)? {
+            (self.active_sector + 1) % SECTORS
+        } else {
+            // Until the erase is done, not even a small record may go into what is left of it.
+            self.write_cursor = SECTOR_SIZE;
+            self.active_sector
+        };
         if self.generations[next_sec] > 0 {
             let mut scratch = Aligned([0u8; MAX_RECORD_PAYLOAD]);
             let (dropped, _, _, _) = scan_sector(&mut self.region, next_sec, &mut scratch.0)?;
             // Its records are out of the log from here on, also if the erase fails half-way.
             self.generations[next_sec] = 0;
             self.live_records = self.live_records.saturating_sub(dropped);
+            // Without a header first: a sector that a power cut leaves half-erased must not look
+            // like a part of the log, least of all like the active one.
+            self.region
+                .write(next_sec, 0, &ZEROS.0[..SECTOR_HEADER_LEN])?;
         }
 
         self.region.erase(next_sec)?;
