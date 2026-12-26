@@ -286,7 +286,9 @@ impl<F: MultiwriteNorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
     /// Appends one payload slice durably and returns its assigned 1-based sequence number.
     ///
     /// If a write fails part-way, the error is returned and the next `append` first makes the
-    /// half-written bytes skippable, so later records stay readable.
+    /// half-written bytes skippable, so later records stay readable. The failed record is not in
+    /// the log then. Only if the power goes before that next `append`, and all of the record had
+    /// reached the flash, the next mount finds it and keeps it.
     ///
     /// # Errors
     /// Returns [`LogError::PayloadTooLarge`] or [`LogError::Flash`] (e.g. simulated power cut).
@@ -369,8 +371,14 @@ impl<F: MultiwriteNorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
             };
             visited_gen = next_gen;
 
+            // Behind the write cursor there may be a record whose append failed: not in the log.
+            let end = if sec == self.active_sector {
+                self.write_cursor
+            } else {
+                SECTOR_SIZE
+            };
             let mut offset = SECTOR_HEADER_LEN;
-            loop {
+            while offset < end {
                 match read_slot(&mut self.region, sec, offset, scratch)? {
                     Slot::End | Slot::Dirty => break,
                     Slot::Dead => offset += ALIGN,
@@ -470,11 +478,12 @@ impl<F: MultiwriteNorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
     /// sector), stamps `active_generation + 1`, and updates `live_records`.
     fn rotate_sector(&mut self) -> Result<(), LogError<F::Error>> {
         let next_sec = (self.active_sector + 1) % SECTORS;
-        let mut dropped = 0usize;
         if self.generations[next_sec] > 0 {
             let mut scratch = Aligned([0u8; MAX_RECORD_PAYLOAD]);
-            let (count, _, _, _) = scan_sector(&mut self.region, next_sec, &mut scratch.0)?;
-            dropped = count;
+            let (dropped, _, _, _) = scan_sector(&mut self.region, next_sec, &mut scratch.0)?;
+            // Its records are out of the log from here on, also if the erase fails half-way.
+            self.generations[next_sec] = 0;
+            self.live_records = self.live_records.saturating_sub(dropped);
         }
 
         self.region.erase(next_sec)?;
@@ -490,7 +499,6 @@ impl<F: MultiwriteNorFlash, const SECTORS: usize, const SECTOR_SIZE: usize>
         self.active_sector = next_sec;
         self.active_generation = next_gen;
         self.write_cursor = SECTOR_HEADER_LEN;
-        self.live_records = self.live_records.saturating_sub(dropped);
         Ok(())
     }
 }

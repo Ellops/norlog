@@ -482,7 +482,95 @@ impl NorFlash for Undefined {
 
 impl MultiwriteNorFlash for Undefined {}
 
+/// A driver that fails now and then, while the device keeps running. The failed operation did
+/// some of its work, or even all of it.
+struct Flaky {
+    flash: RawFlash,
+    random: u64,
+    one_in: u64,
+}
+
+impl Flaky {
+    fn below(&mut self, n: u64) -> u64 {
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        (self.random >> 16) % n
+    }
+
+    /// How many of `len` bytes the next operation gets done if it fails.
+    fn failure(&mut self, len: usize) -> Option<usize> {
+        let words = len as u64 / 4;
+        (self.below(self.one_in) == 0).then(|| 4 * usize::try_from(self.below(words + 1)).unwrap())
+    }
+}
+
+impl ErrorType for Flaky {
+    type Error = NorFlashErrorKind;
+}
+
+impl ReadNorFlash for Flaky {
+    const READ_SIZE: usize = 4;
+
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        self.flash.read(offset, bytes)
+    }
+
+    fn capacity(&self) -> usize {
+        self.flash.capacity()
+    }
+}
+
+impl NorFlash for Flaky {
+    const WRITE_SIZE: usize = 4;
+    const ERASE_SIZE: usize = SECTOR_SIZE;
+
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+        if let Some(done) = self.failure((to - from) as usize) {
+            self.flash.bytes[from as usize..from as usize + done].fill(0xFF);
+            return Err(NorFlashErrorKind::Other);
+        }
+        self.flash.erase(from, to)
+    }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+        if let Some(done) = self.failure(bytes.len()) {
+            self.flash.write(offset, &bytes[..done])?;
+            return Err(NorFlashErrorKind::Other);
+        }
+        self.flash.write(offset, bytes)
+    }
+}
+
+impl MultiwriteNorFlash for Flaky {}
+
 proptest! {
+    /// After every append, failed or not, the log shows the newest acknowledged records and
+    /// nothing else, and `live_records` counts them right.
+    #[test]
+    fn a_failing_driver_does_not_confuse_the_log(
+        random in 1u64..,
+        one_in in 3u64..30,
+        lengths in proptest::collection::vec(0usize..40, 1..120)
+    ) {
+        // Formatting has to work; the failures start after it.
+        let blank = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(<RawFlash>::new(vec![0xFF; TOTAL]), 0);
+        let flash = Flaky { flash: blank.unwrap().release(), random, one_in };
+        let mut log = NorLog::<_, SECTORS, SECTOR_SIZE>::mount(flash, 0).unwrap();
+        let mut acked: Vec<(u64, Vec<u8>)> = Vec::new();
+        for (step, len) in lengths.into_iter().enumerate() {
+            let payload = vec![u8::try_from(step).unwrap(); len];
+            if let Ok(seq) = log.append(&payload) {
+                prop_assert_eq!(seq, acked.len() as u64 + 1);
+                acked.push((seq, payload));
+            }
+            let got = read_all(&mut log);
+            prop_assert!(acked.ends_with(&got), "step {}: {:?}", step, got);
+            prop_assert_eq!(got.last(), acked.last());
+            prop_assert_eq!(log.stats().live_records, got.len(), "step {}", step);
+        }
+    }
+
     /// Boots in a row, each ending in a cut that leaves undefined bits behind. No record may
     /// come back wrong, and every acknowledged one of the newer sectors has to be there.
     #[test]
