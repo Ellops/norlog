@@ -6,7 +6,7 @@ Designed for microcontrollers where sensor buffers or event logs must survive su
 
 | Chip | Driver | |
 |---|---|---|
-| ESP32 family | `esp-storage`, or a partition from `esp-bootloader-esp-idf` | [example](examples/esp32c3), and the driver's own PC emulation |
+| ESP32 family | `esp-storage`, or a partition from `esp-bootloader-esp-idf` | tried on an ESP32-C3 ([example](examples/esp32c3)), and in the driver's own PC emulation |
 | RP2040, RP235x | `embassy-rp` | has the traits, not tried |
 | nRF52 | `embassy-nrf` | has the traits, not tried |
 | STM32 | `embassy-stm32` | **no**: the driver does not allow a second write to the same word |
@@ -82,6 +82,8 @@ Verified locally:
 - 1,000 power cuts in a row, each during the first append after a start.
 - A driver that returns errors at random while the device keeps running, in 20,000 random runs: readers see the acknowledged records and nothing else.
 - `esp-storage` 0.11 in its PC emulation: 200 mounts and 3,400 records of 0 to 256 bytes.
+- A real ESP32-C3, reset 500 times at random moments while it stored about 85,000 records (`scripts/reset_test_esp32c3.py`): no wrong record, no gap, every reported record still there.
+- The raw flash of that chip after 150 more resets, read by a separate Python script: 94 had left a sector erased and without its header, 21 a record half written. The next start zeroed exactly the bytes of the torn record each time.
 - `proptest` state-machine equivalence against a reference ring buffer across arbitrary appends and remounts.
 - Host torture harness (`norlog torture --cuts 5000`): a chain of 5,000 boots on one flash part, each ending in a power cut: 3,743 during an append, 1,007 during a sector erase, 250 during mount's own recovery. After every boot, a clean remount checked the 60,071 acknowledged appends: **0 wrong records, 0 gaps, the newest record always present, no number reused, no sector erased to recover**.
 - Wear leveling: **min 160 / max 161 erases (`delta = 1`)** after 100,000 appends on 8 × 4 KiB sectors.
@@ -97,7 +99,7 @@ Verified locally:
 - No encryption at rest.
 - The number and size of the sectors belong to the data. A later firmware may add sectors at the end. With fewer sectors or another sector size, `mount` finds only a part of the records.
 - A damaged bit inside a committed record is rejected by its CRC, but readers stop there, so the rest of that sector's records stay hidden (never returned wrong) until rotation erases the sector. If such damage sits in the active sector with more data after it, mount rolls to the next sector, erasing the oldest one, and gives out the numbers of the hidden records again. A damaged sector header hides the whole sector.
-- Tested against simulated flash. The ESP32-C3 example builds, but no real flash chip has been through a power-cut test yet.
+- No real flash chip has been through a power-cut test yet. The resets of the ESP32-C3 stop the program, but the flash chip keeps its power and finishes the page or sector it is working on.
 
 ## License
 
