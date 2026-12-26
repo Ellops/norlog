@@ -23,10 +23,12 @@ STORED = re.compile(rb"stored (\d+)\r?\n")
 
 
 def reset(port):
-    port.rts = True
-    time.sleep(0.05)
-    port.reset_input_buffer()
-    port.rts = False
+    for rts in (True, False):
+        port.rts = rts
+        port.dtr = False  # Windows sends the new RTS only together with DTR
+        if rts:
+            time.sleep(0.05)
+            port.reset_input_buffer()
 
 
 def main():
@@ -37,7 +39,7 @@ def main():
     port.dtr = port.rts = False
     port.open()
 
-    newest = kept_total = 0
+    before, newest, kept_total = None, 0, 0
     for number in range(resets):
         reset(port)
         text, began, end = b"", time.monotonic(), None
@@ -49,13 +51,14 @@ def main():
                     sys.exit(f"reset {number}: {wrong} wrong records or gaps: {start[0].decode()}")
                 if last < newest:
                     sys.exit(f"reset {number}: record {newest} was stored, the newest is {last}")
+                before = last if before is None else before
                 kept_total += kept
                 end = time.monotonic() + rng.uniform(0.0, 0.4)
             if b"panicked" in text or (end is None and time.monotonic() - began > 5):
-                sys.exit(f"reset {number}: no start report\n{text.decode(errors='replace')}")
+                sys.exit(f"reset {number}: no start report\n{text[-600:].decode(errors='replace')}")
         stored = STORED.findall(text)
         newest = int(stored[-1]) if stored else last
-    print(f"{resets} resets, {newest} records stored, {kept_total // resets} kept on average")
+    print(f"{resets} resets, {newest - before} records stored, {kept_total // resets} kept on average")
     print("no wrong record, no gap, every reported record still there")
 
 
