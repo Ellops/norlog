@@ -6,12 +6,12 @@ Designed for microcontrollers where sensor buffers or event logs must survive su
 
 | Chip | Driver | |
 |---|---|---|
-| ESP32 family | `esp-storage`, or a partition from `esp-bootloader-esp-idf` | tried on an ESP32-C3 ([example](examples/esp32c3)), and in the driver's own PC emulation |
+| ESP32 family | `esp-storage`, or a partition from `esp-bootloader-esp-idf` | tried on an ESP32-C3 ([example](https://github.com/Ellops/norlog/tree/main/examples/esp32c3)), and in the driver's own PC emulation |
 | RP2040, RP235x | `embassy-rp` | has the traits, not tried |
 | nRF52 | `embassy-nrf` | has the traits, not tried |
 | STM32 | `embassy-stm32` | **no**: the driver does not allow a second write to the same word |
 
-![norlog wear spread, in-RAM NOR throughput, and a 5,000-cut power-fail torture run with 0 failed checks](docs/bench.png)
+![norlog wear spread, in-RAM NOR throughput, and a 5,000-cut power-fail torture run with 0 failed checks](https://raw.githubusercontent.com/Ellops/norlog/main/docs/bench.png)
 
 *Regenerate the chart with `python bench/plot.py`.*
 
@@ -30,8 +30,8 @@ Torn records take up space like whole ones. A sector that holds nothing else is 
 ## Usage
 
 ```bash
-cargo add --git https://github.com/Ellops/norlog norlog
-cargo install --git https://github.com/Ellops/norlog norlog-cli   # the torture test and benchmark, on your computer
+cargo add norlog             # the log, for firmware or a computer
+cargo install norlog-cli     # the torture test and benchmark, on your computer
 ```
 
 ```rust
@@ -64,7 +64,7 @@ let mut log = NorLog::<_, 8, 4096>::mount(flash, 0x11_0000)?;
 
 The driver needs the `embedded-storage` traits `NorFlash` and `MultiwriteNorFlash`, because recovery zeroes words that are already written. Pass `&mut flash` to keep the driver for other uses.
 
-[`examples/esp32c3`](examples/esp32c3) finds its partition by name, checks all records at every start and appends. `scripts/reset_test_esp32c3.py` resets the chip at random moments meanwhile.
+[`examples/esp32c3`](https://github.com/Ellops/norlog/tree/main/examples/esp32c3) finds its partition by name, checks all records at every start and appends. `scripts/reset_test_esp32c3.py` resets the chip at random moments meanwhile.
 
 ## Verification & Cross-Compilation
 
@@ -87,7 +87,7 @@ Verified locally:
 - `proptest` state-machine equivalence against a reference ring buffer across arbitrary appends and remounts.
 - Host torture harness (`norlog torture --cuts 5000`): a chain of 5,000 boots on one flash part, each ending in a power cut: 3,743 during an append, 1,007 during a sector erase, 250 during mount's own recovery. After every boot, a clean remount checked the 60,071 acknowledged appends: **0 wrong records, 0 gaps, the newest record always present, no number reused, no sector erased to recover**.
 - Wear leveling: **min 160 / max 161 erases (`delta = 1`)** after 100,000 appends on 8 × 4 KiB sectors.
-- Full benchmark table in [`bench/results.md`](bench/results.md).
+- Full benchmark table in [`bench/results.md`](https://github.com/Ellops/norlog/blob/main/bench/results.md).
 
 ## Limits
 
@@ -103,4 +103,4 @@ Verified locally:
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/Ellops/norlog/blob/main/LICENSE)
